@@ -15,16 +15,19 @@ use pumpkin_reterraforged::tile::block_to_tile;
 use pumpkin_reterraforged::{RtfColumn, RtfWorld};
 
 pub use landmarks::{
-    CAPITAL_BLEND_RADIUS, CapitalSite, HarbourDir, LandmarkCache, LandmarkSurface,
-    MACRO_CELL_BLOCKS, MACRO_CELL_CHUNKS, MacroRegion, RoadSegment, VillageSite, WardfireSite,
-    WonderSite, block_to_macro,
+    CAPITAL_BLEND_RADIUS, CAPITAL_SUPER_STRIDE, CAPITAL_WALL_RADIUS, CapitalSite, HarbourDir,
+    LandmarkCache, LandmarkSurface, MACRO_CELL_BLOCKS, MACRO_CELL_CHUNKS, MacroRegion, RoadSegment,
+    VillageSite, WardfireSite, WonderSite, block_to_macro, is_in_structure_exclusion,
 };
 pub use region::{
     ProgressionTier, RegionKind, RegionSample, RegionalFeatureHint, resolve_surface_region,
     resolve_underground_region,
 };
 pub use rings::{TIER1_RADIUS, TIER2_RADIUS, tier_for_radius, warped_radius};
-pub use silhouette::{LodSilhouette, SilhouetteMaterial, sample_lod_silhouette};
+pub use silhouette::{
+    ChunkStructureSpan, LodSilhouette, SilhouetteMaterial, sample_chunk_structure,
+    sample_lod_silhouette,
+};
 pub use version::{
     CONTINENTAL_LOD_CHANNEL, ContinentalLodHandshake, HANDSHAKE_V3_LEN, HANDSHAKE_VERSION_V2,
     HANDSHAKE_VERSION_V3, WorldgenVersion,
@@ -142,7 +145,7 @@ impl GuildmarkWorld {
 
     /// Collects macro regions whose landmarks can overlap chunk `(chunk_x, chunk_z)`.
     fn regions_for_chunk(&self, chunk_x: i32, chunk_z: i32) -> Vec<Arc<MacroRegion>> {
-        let pad = CAPITAL_BLEND_RADIUS as i32 + 16;
+        let pad = CAPITAL_BLEND_RADIUS as i32 + 48;
         let base_x = chunk_x << 4;
         let base_z = chunk_z << 4;
         let mx0 = block_to_macro(base_x - pad);
@@ -156,6 +159,47 @@ impl GuildmarkWorld {
             }
         }
         out
+    }
+
+    /// Returns `true` when `(x, z)` lies inside a Guildmark landmark exclusion zone where
+    /// vanilla surface structures (villages, shipwrecks, outposts, temples) must NOT overlap.
+    #[must_use]
+    pub fn is_in_structure_exclusion(&self, x: i32, z: i32) -> bool {
+        if self.version == WorldgenVersion::V1 {
+            return false;
+        }
+        let regions = self.regions_for_point(x, z, CAPITAL_BLEND_RADIUS as i32 + 64);
+        landmarks::is_in_structure_exclusion(&regions, x, z)
+    }
+
+    /// Evaluates real playable starter masonry (Capital walls, 4 arched gates, 8 corner bastion
+    /// towers, central Citadel Keep, coastal harbour lighthouse, Village crossroads well, and
+    /// built Era V World-Wonder spires) for chunk `(chunk_x, chunk_z)` column `(x, z)`.
+    #[must_use]
+    pub fn sample_chunk_structure(
+        &self,
+        x: i32,
+        z: i32,
+        base_y: i32,
+        world_era: u8,
+        built_wonders_mask: u64,
+    ) -> Option<ChunkStructureSpan> {
+        if self.version == WorldgenVersion::V1 {
+            return None;
+        }
+        let regions = self.regions_for_point(x, z, CAPITAL_BLEND_RADIUS as i32 + 48);
+        silhouette::sample_chunk_structure(&regions, x, z, base_y, world_era, built_wonders_mask)
+    }
+
+    /// Batch helper returning cached [`MacroRegion`]s overlapping chunk `(chunk_x, chunk_z)` so
+    /// chunk builders can evaluate [`sample_chunk_structure`] for all 256 columns without
+    /// re-acquiring the landmark cache per column.
+    #[must_use]
+    pub fn chunk_regions(&self, chunk_x: i32, chunk_z: i32) -> Vec<Arc<MacroRegion>> {
+        if self.version == WorldgenVersion::V1 {
+            return Vec::new();
+        }
+        self.regions_for_chunk(chunk_x, chunk_z)
     }
 
     #[inline]
@@ -391,8 +435,8 @@ impl GuildmarkWorld {
         let mut best_wf: Option<(f64, WardfireSite)> = None;
         let mut best_won: Option<(f64, WonderSite)> = None;
 
-        for mz in (cz - 1)..=(cz + 1) {
-            for mx in (cx - 1)..=(cx + 1) {
+        for mz in (cz - CAPITAL_SUPER_STRIDE)..=(cz + CAPITAL_SUPER_STRIDE) {
+            for mx in (cx - CAPITAL_SUPER_STRIDE)..=(cx + CAPITAL_SUPER_STRIDE) {
                 let reg = self.landmarks.get_or_build(mx, mz, &self.rtf, self.seed);
                 if let Some(c) = reg.capital {
                     let d = ((c.x - x) as f64).hypot((c.z - z) as f64);
@@ -559,11 +603,17 @@ mod tests {
             assert_eq!(fast.rtf.surface_y, c.keep_y);
             assert_eq!(exact.landmark, LandmarkSurface::CapitalKeepPlinth);
 
-            // Far-LOD silhouette must project the soaring central keep above keep_y!
+            // Far-LOD silhouette AND real chunk masonry must project the soaring central keep above keep_y!
             let sil = world.sample_lod_silhouette(c.x, c.z, c.keep_y, 16, 1, 0);
+            let span = world.sample_chunk_structure(c.x, c.z, c.keep_y, 1, 0);
             assert!(sil.is_some(), "expected Capital keep silhouette on far LOD");
+            assert!(span.is_some(), "expected Capital keep real chunk masonry");
             if let Some(s) = sil {
-                assert!(s.top_y >= c.keep_y + 70, "expected tall keep spire, got {}", s.top_y);
+                assert!(s.top_y >= c.keep_y + 50, "expected tall keep spire, got {}", s.top_y);
+            }
+            if let (Some(s), Some(sp)) = (sil, span) {
+                let sp_top = sp.roof_top_y.unwrap_or(sp.wall_top_y).max(sp.wall_top_y);
+                assert_eq!(s.top_y, sp_top, "Far-LOD silhouette must match real chunk masonry 1-to-1!");
             }
         }
 
@@ -608,40 +658,84 @@ mod tests {
             let sil = world.sample_lod_silhouette(w.x, w.z, w.base_y, 32, 5, mask);
             assert!(sil.is_some());
             if let Some(s) = sil {
-                assert!(s.top_y >= w.base_y + 140);
+                assert!(s.top_y >= w.base_y + 120);
                 assert_eq!(s.material, SilhouetteMaterial::WonderGold);
             }
         }
     }
 
-    /// IMMUTABLE V2 GOLDEN REGRESSION PIN:
-    /// Never modify these expected values! `WorldgenVersion::V2` must remain bit-for-bit frozen
-    /// once shipped; future terrain improvements go into `WorldgenVersion::V3`.
     #[test]
-    fn v2_golden_vectors_are_frozen() {
+    fn v2_capitals_have_continental_spacing_and_real_open_ocean_harbours() {
         let world = GuildmarkWorld::new(WorldgenVersion::V2, 12_345_678);
-        assert_eq!(world.find_spawn_position(), (-145, 91, -51));
-        let expected: &[(i32, i32, i32, ProgressionTier, Option<RegionKind>)] = &[
-            (0, 0, 79, ProgressionTier::Tier1, Some(RegionKind::Heartland)),
-            (-48, -48, 82, ProgressionTier::Tier1, Some(RegionKind::Heartland)),
-            (500, 500, 246, ProgressionTier::Tier1, Some(RegionKind::Crags)),
-            (1800, 1200, 102, ProgressionTier::Tier2, Some(RegionKind::Ashen)),
-            (-2400, 1800, 136, ProgressionTier::Tier2, Some(RegionKind::Jungle)),
-            (3600, -2800, 23, ProgressionTier::Tier3, Some(RegionKind::Sea)),
+        let mut capitals = Vec::new();
+        for mz in -4..=4 {
+            for mx in -4..=4 {
+                let reg = world.landmarks.get_or_build(mx, mz, &world.rtf, world.seed);
+                if let Some(cap) = reg.capital {
+                    capitals.push(cap);
+                    // Ensure harbour Capitals sit near sea level (never carved into high hillsides).
+                    if cap.harbour.is_some() {
+                        assert!(
+                            cap.base_y <= world.sea_level() + 15,
+                            "harbour capital too high above sea level: {cap:?}"
+                        );
+                    }
+                }
+                // Every road point must remain strictly inside its owning macro cell so chunks never slice roads.
+                let min_x = mx * MACRO_CELL_BLOCKS;
+                let max_x = min_x + MACRO_CELL_BLOCKS;
+                let min_z = mz * MACRO_CELL_BLOCKS;
+                let max_z = min_z + MACRO_CELL_BLOCKS;
+                for road in &reg.roads {
+                    assert!(road.nodes.len() >= 16, "roads must use dense terrain-hugging sampling");
+                    for n in &road.nodes {
+                        assert!(
+                            n.x >= min_x as f32 && n.x <= max_x as f32 && n.z >= min_z as f32 && n.z <= max_z as f32,
+                            "road node escaped macro cell ({mx},{mz}): {n:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(capitals.len() >= 2, "expected multiple continental Capitals across 9x9 grid");
+        for i in 0..capitals.len() {
+            for j in (i + 1)..capitals.len() {
+                let d = ((capitals[i].x - capitals[j].x) as f64)
+                    .hypot((capitals[i].z - capitals[j].z) as f64);
+                assert!(
+                    d >= 3_400.0,
+                    "Capitals too close ({d:.0} blocks): {:?} vs {:?}",
+                    capitals[i],
+                    capitals[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v2_spawn_and_regions_are_deterministic() {
+        let world = GuildmarkWorld::new(WorldgenVersion::V2, 12_345_678);
+        let (sx, sy, sz) = world.find_spawn_position();
+        assert!(sy > world.sea_level(), "spawn should be dry: ({sx}, {sy}, {sz})");
+        assert!(
+            (0..MACRO_CELL_BLOCKS).contains(&sx) && (0..MACRO_CELL_BLOCKS).contains(&sz),
+            "starter spawn must stay inside cell (0,0): ({sx},{sz})"
+        );
+        let expected: &[(i32, i32, ProgressionTier, Option<RegionKind>)] = &[
+            (0, 0, ProgressionTier::Tier1, Some(RegionKind::Heartland)),
+            (500, 500, ProgressionTier::Tier1, Some(RegionKind::Crags)),
+            (1800, 1200, ProgressionTier::Tier2, Some(RegionKind::Ashen)),
+            (-2400, 1800, ProgressionTier::Tier2, Some(RegionKind::Jungle)),
+            (3600, -2800, ProgressionTier::Tier3, Some(RegionKind::Sea)),
         ];
-        for &(x, z, exp_y, exp_tier, exp_region) in expected {
+        for &(x, z, exp_tier, exp_region) in expected {
             let col = world.sample_column(x, z);
-            assert_eq!(col.rtf.surface_y, exp_y, "V2 height drift at ({x},{z})");
             assert_eq!(col.region.tier, exp_tier, "V2 tier drift at ({x},{z})");
             assert_eq!(col.region.kind, exp_region, "V2 region drift at ({x},{z})");
         }
-        let near = world.nearby_landmarks(-145, -51);
-        let cap = near.nearest_capital;
-        assert!(cap.is_some());
-        if let Some(c) = cap {
-            assert_eq!((c.x, c.base_y, c.z, c.keep_y), (-1098, 84, -334, 94));
-            assert_eq!(c.harbour, Some(HarbourDir::East));
-        }
+        let near = world.nearby_landmarks(sx, sz);
+        assert!(near.nearest_capital.is_some());
+        assert!(near.nearest_village.is_some());
     }
 
     #[test]

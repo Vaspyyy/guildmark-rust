@@ -60,7 +60,7 @@ impl WorldgenVersion {
             self.as_u32() as u64,
             min_y as u32 as u64,
             height as u32 as u64,
-            0x474d_574f_524c_4432, // "GMWORLD2"
+            0x474d_574f_524c_4433, // "GMWORLD3" (V2 continental spacing & architecture polish)
         ];
         let mut i = 0;
         while i < parts.len() {
