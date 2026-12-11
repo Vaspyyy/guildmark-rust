@@ -1,0 +1,13 @@
+[package]
+name = "guildmark-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+guildmark-protocol = { path = "../guildmark-protocol" }
+guildmark-world = { path = "../guildmark-world" }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }

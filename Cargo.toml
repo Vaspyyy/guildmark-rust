@@ -3,6 +3,10 @@ resolver = "2"
 members = [
     "crates/pumpkin-reterraforged",
     "crates/guildmark-world",
+    "crates/guildmark-protocol",
+    "crates/guildmark-assets",
+    "crates/guildmark-server",
+    "crates/guildmark-client",
 ]
 
 [workspace.package]

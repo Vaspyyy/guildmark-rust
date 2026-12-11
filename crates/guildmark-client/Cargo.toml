@@ -1,0 +1,19 @@
+[package]
+name = "guildmark-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+audio = ["dep:cpal", "dep:symphonia"]
+
+[dependencies]
+guildmark-assets = { path = "../guildmark-assets" }
+guildmark-protocol = { path = "../guildmark-protocol" }
+guildmark-world = { path = "../guildmark-world" }
+cpal = { version = "0.16", optional = true }
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis"], optional = true }

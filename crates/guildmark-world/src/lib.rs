@@ -3,6 +3,7 @@
 
 pub mod landmarks;
 pub mod region;
+pub mod region_names;
 pub mod rings;
 pub mod silhouette;
 pub mod version;
@@ -23,6 +24,7 @@ pub use region::{
     ProgressionTier, RegionKind, RegionSample, RegionalFeatureHint, resolve_surface_region,
     resolve_underground_region,
 };
+pub use region_names::{region_cell_id, region_name, region_subtitle};
 pub use rings::{TIER1_RADIUS, TIER2_RADIUS, tier_for_radius, warped_radius};
 pub use silhouette::{
     ChunkStructureSpan, LodSilhouette, SilhouetteMaterial, sample_chunk_structure,
