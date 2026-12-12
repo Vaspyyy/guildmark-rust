@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod atmosphere;
+pub mod combat;
 pub mod hud;
 pub mod music;
 pub mod registry;
@@ -19,12 +20,13 @@ use std::sync::Arc;
 
 use guildmark_assets::{AssetError, GuildmarkAssets};
 use guildmark_protocol::{
-    AudioAtmoS2C, BootstrapS2C, HelloPayload, PROTOCOL_VERSION, RegistrySyncS2C, SessionMessage,
-    WireError,
+    AudioAtmoS2C, BootstrapS2C, CombatS2C, HelloPayload, PROTOCOL_VERSION, RegistrySyncS2C,
+    SessionMessage, WireError,
 };
 use guildmark_world::region_subtitle;
 
 use crate::atmosphere::FogAtmosphereState;
+use crate::combat::CombatClientState;
 use crate::hud::{RegionBannerFrame, RegionBannerState, RpgHudState};
 use crate::music::{DEFAULT_CROSSFADE_SECS, MusicController};
 use crate::registry::ClientRegistry;
@@ -67,6 +69,10 @@ pub enum ClientEvent {
         solo: bool,
         player_count: u16,
     },
+    CombatUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+    },
     ShutdownWarning(String),
 }
 
@@ -77,6 +83,7 @@ pub struct GuildmarkClientState {
     pub atmosphere: FogAtmosphereState,
     pub banner: RegionBannerState,
     pub hud: RpgHudState,
+    pub combat: CombatClientState,
     pub music: MusicController,
     pub protocol_accepted: bool,
     pub server_crate_rev: Option<String>,
@@ -101,6 +108,7 @@ impl GuildmarkClientState {
             atmosphere: FogAtmosphereState::default(),
             banner: RegionBannerState::default(),
             hud: RpgHudState::default(),
+            combat: CombatClientState::default(),
             music: MusicController::new(),
             protocol_accepted: false,
             server_crate_rev: None,
@@ -130,6 +138,7 @@ impl GuildmarkClientState {
         self.atmosphere = FogAtmosphereState::default();
         self.banner = RegionBannerState::default();
         self.hud = RpgHudState::default();
+        self.combat = CombatClientState::default();
         self.music.request_track(None, 1.0, self.assets.as_ref());
         self.protocol_accepted = false;
         self.server_crate_rev = None;
@@ -141,6 +150,7 @@ impl GuildmarkClientState {
         self.atmosphere.tick(dt_secs);
         self.banner.tick(dt_secs);
         self.hud.tick(dt_secs);
+        self.combat.tick(dt_secs);
         self.music.tick(dt_secs);
     }
 
@@ -212,6 +222,7 @@ impl GuildmarkClientState {
         self.hud.stamina.trail = boot.stamina;
         self.hud.flask_charges = boot.flask_charges;
         self.hud.max_flask_charges = boot.max_flask_charges;
+        self.hud.flask_owned = boot.flask_charges > 0;
         self.hud.current_region_kind = kind;
         self.hud.current_region_name.clone_from(&boot.current_region_name);
         region_subtitle(kind).clone_into(&mut self.hud.current_region_subtitle);
@@ -332,6 +343,90 @@ impl GuildmarkClientState {
             }
         }
     }
+
+    /// Processes an authoritative Slice D1 `guildmark:combat` server payload, updating vitals,
+    /// active moves, enemy stagger overlays, Wardfire callouts, Death Purse markers, and playing
+    /// the matching Guildmark zero-conversion `.ogg` combat cue.
+    pub fn handle_combat(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = CombatS2C::decode(bytes)?;
+        if let CombatS2C::Vitals {
+            stamina,
+            max_stamina,
+            focus,
+            max_focus,
+            flask_charges,
+            max_flask_charges,
+            flask_owned,
+            guild_marks,
+            ..
+        } = msg
+        {
+            self.hud.active = true;
+            self.hud.stamina.set(stamina, max_stamina);
+            self.hud.focus.set(focus, max_focus);
+            self.hud.flask_charges = flask_charges;
+            self.hud.max_flask_charges = max_flask_charges;
+            self.hud.flask_owned = flask_owned;
+            self.hud.guild_marks = guild_marks;
+        }
+
+        let summary = match &msg {
+            CombatS2C::Vitals {
+                stamina,
+                focus,
+                flask_charges,
+                max_flask_charges,
+                flask_owned,
+                guild_marks,
+                flags,
+                ..
+            } => format!(
+                "vitals stam={stamina:.1} focus={focus:.1} flask={flask_charges}/{max_flask_charges} owned={flask_owned} marks={guild_marks} flags=0x{flags:02x}"
+            ),
+            CombatS2C::MoveEvent {
+                entity_id,
+                move_id,
+                seq,
+                status,
+                ..
+            } => format!(
+                "move entity={entity_id} id={} seq={seq} status={status:?}",
+                move_id.spec().key
+            ),
+            CombatS2C::StaggerEvent {
+                entity_id,
+                ticks,
+                kind,
+            } => format!("stagger entity={entity_id} ticks={ticks} kind={kind:?}"),
+            CombatS2C::WardfireEvent {
+                kind,
+                x,
+                y,
+                z,
+                name,
+                ..
+            } => format!("wardfire kind={kind:?} pos=({x},{y},{z}) name=\"{name}\""),
+            CombatS2C::PurseEvent {
+                kind,
+                amount,
+                forfeited_amount,
+                pos,
+            } => format!(
+                "purse kind={kind:?} amount={amount} forfeited={forfeited_amount} pos={pos:?}"
+            ),
+        };
+
+        let cue = self.combat.apply_s2c(&msg);
+        if let Some(event_name) = cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        Ok(ClientEvent::CombatUpdated {
+            summary,
+            sfx_cue: cue.map(ToOwned::to_owned),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -448,5 +543,130 @@ mod tests {
         // Marsh green channel dominates blue compared to sky blue [0.75, 0.85, 1.0].
         assert!(tinted_rgb[1] > tinted_rgb[2], "expected marsh green-gold tint, got {tinted_rgb:?}");
         assert!(tinted_end < 200.0, "expected marsh fog_end near 150, got {tinted_end}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn slice_d1_client_combat_prediction_dodge_curve_and_s2c_handlers() {
+        use guildmark_protocol::{
+            CombatC2S, MoveId, MoveStatus, PurseEventKind, StaggerKind, VITALS_GUARD_COUNTER,
+            VITALS_IN_COMBAT, WardfireEventKind, WardfireSummary, WeaponClass,
+        };
+
+        let mut client = GuildmarkClientState::default();
+        let _ = client.discover_and_attach_assets(None, None);
+
+        // 1. Dodge roll emits StartMove(Roll) and yields forward velocity along yaw=0 (+Z).
+        let dodge_pkt = client.combat.request_dodge(true, 0.0, 100.0);
+        assert!(matches!(
+            dodge_pkt,
+            Some(CombatC2S::StartMove {
+                move_id: MoveId::Roll,
+                ..
+            })
+        ));
+        let vel = client.combat.poll_dodge_velocity();
+        assert!(matches!(vel, Some((vx, vz)) if vx.abs() < 1e-4 && (vz - 0.55).abs() < 1e-4));
+        // Duplicate poll on same tick returns None.
+        assert!(client.combat.poll_dodge_velocity().is_none());
+
+        // Advance past roll completion.
+        for _ in 0..15 {
+            client.tick(0.05);
+        }
+
+        // 2. Straight sword 3-hit light combo chains SwordL1 -> SwordL2 -> SwordL3.
+        let l1 = client
+            .combat
+            .request_light_attack(WeaponClass::StraightSword, false, false, 0.0, 100.0);
+        assert!(matches!(
+            l1,
+            Some(CombatC2S::StartMove {
+                move_id: MoveId::SwordL1,
+                ..
+            })
+        ));
+        for _ in 0..8 {
+            client.tick(0.05);
+        }
+        let l2 = client
+            .combat
+            .request_light_attack(WeaponClass::StraightSword, false, false, 0.0, 88.0);
+        assert!(matches!(
+            l2,
+            Some(CombatC2S::StartMove {
+                move_id: MoveId::SwordL2,
+                ..
+            })
+        ));
+
+        // 3. Authoritative S2C Vitals + Stagger + Wardfire + Purse updates.
+        let vitals = CombatS2C::Vitals {
+            stamina: 74.0,
+            max_stamina: 100.0,
+            focus: 36.0,
+            max_focus: 40.0,
+            flask_charges: 3,
+            max_flask_charges: 3,
+            flask_owned: true,
+            guild_marks: 180,
+            flags: VITALS_IN_COMBAT | VITALS_GUARD_COUNTER,
+            ack_seq: 2,
+        };
+        assert!(client.handle_combat(&vitals.encode()).is_ok());
+        assert!(client.hud.flask_owned);
+        assert_eq!(client.hud.flask_charges, 3);
+        assert_eq!(client.hud.guild_marks, 180);
+        assert!(client.combat.guard_counter_ready);
+
+        let stagger = CombatS2C::StaggerEvent {
+            entity_id: 55,
+            ticks: 50,
+            kind: StaggerKind::Broken,
+        };
+        assert!(client.handle_combat(&stagger.encode()).is_ok());
+        assert!(client.combat.is_entity_staggered(55));
+        assert!(client.combat.toast.is_some());
+
+        let wf = CombatS2C::WardfireEvent {
+            kind: WardfireEventKind::Kindled,
+            x: 10,
+            y: 80,
+            z: 20,
+            name: "Ambervale Shrine".into(),
+            can_wait: true,
+            message: "Ambervale Shrine Kindled".into(),
+            kindled_list: vec![WardfireSummary {
+                x: 10,
+                y: 80,
+                z: 20,
+                name: "Ambervale Shrine".into(),
+            }],
+        };
+        assert!(client.handle_combat(&wf.encode()).is_ok());
+        assert_eq!(client.combat.kindled_wardfires.len(), 1);
+
+        let drop_purse = CombatS2C::PurseEvent {
+            kind: PurseEventKind::Dropped,
+            amount: 180,
+            forfeited_amount: 0,
+            pos: Some([12, 80, 22]),
+        };
+        assert!(client.handle_combat(&drop_purse.encode()).is_ok());
+        assert_eq!(
+            client.combat.active_purse.map(|p| p.amount),
+            Some(180)
+        );
+
+        let move_reject = CombatS2C::MoveEvent {
+            entity_id: 1,
+            move_id: MoveId::SwordL2,
+            seq: 2,
+            status: MoveStatus::Reject,
+            extra: 4,
+            critical_target: None,
+        };
+        assert!(client.handle_combat(&move_reject.encode()).is_ok());
+        assert!(client.combat.exhausted_flash_secs > 0.0);
     }
 }

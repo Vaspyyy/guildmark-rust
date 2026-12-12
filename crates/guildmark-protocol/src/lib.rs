@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod combat;
+pub use combat::*;
+
 use guildmark_world::RegionKind;
 
 /// Wire protocol major version for Phase C+ `guildmark:*` custom payloads.
@@ -85,54 +88,58 @@ impl std::error::Error for WireError {}
 
 // ── Binary cursor helpers ────────────────────────────────────────────────────────────────────────
 
-struct Writer {
+pub(crate) struct Writer {
     buf: Vec<u8>,
 }
 
 impl Writer {
-    fn with_header(cap: usize) -> Self {
+    pub(crate) fn with_header(cap: usize) -> Self {
         let mut buf = Vec::with_capacity(cap + 6);
         buf.extend_from_slice(&WIRE_MAGIC.to_le_bytes());
         buf.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
         Self { buf }
     }
 
-    fn u8(&mut self, v: u8) {
+    pub(crate) fn u8(&mut self, v: u8) {
         self.buf.push(v);
     }
 
-    fn bool(&mut self, v: bool) {
+    pub(crate) fn bool(&mut self, v: bool) {
         self.buf.push(u8::from(v));
     }
 
-    fn u16(&mut self, v: u16) {
+    pub(crate) fn u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn u32(&mut self, v: u32) {
+    pub(crate) fn i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn i64(&mut self, v: i64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn f32(&mut self, v: f32) {
+    pub(crate) fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn str(&mut self, s: &str) {
+    pub(crate) fn f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub(crate) fn str(&mut self, s: &str) {
         let bytes = s.as_bytes();
         let len = bytes.len().min(MAX_WIRE_STRING_LEN) as u16;
         self.u16(len);
         self.buf.extend_from_slice(&bytes[..len as usize]);
     }
 
-    fn opt_str(&mut self, s: Option<&str>) {
+    pub(crate) fn opt_str(&mut self, s: Option<&str>) {
         match s {
             Some(v) => {
                 self.bool(true);
@@ -142,18 +149,18 @@ impl Writer {
         }
     }
 
-    fn into_vec(self) -> Vec<u8> {
+    pub(crate) fn into_vec(self) -> Vec<u8> {
         self.buf
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn with_header(data: &'a [u8]) -> Result<Self, WireError> {
+    pub(crate) fn with_header(data: &'a [u8]) -> Result<Self, WireError> {
         let mut r = Self { data, pos: 0 };
         let magic = r.u16()?;
         if magic != WIRE_MAGIC {
@@ -176,44 +183,49 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn u8(&mut self) -> Result<u8, WireError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, WireError> {
         Ok(self.take(1)?[0])
     }
 
-    fn bool(&mut self) -> Result<bool, WireError> {
+    pub(crate) fn bool(&mut self) -> Result<bool, WireError> {
         Ok(self.u8()? != 0)
     }
 
-    fn u16(&mut self) -> Result<u16, WireError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, WireError> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn u32(&mut self) -> Result<u32, WireError> {
+    pub(crate) fn i32(&mut self) -> Result<i32, WireError> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub(crate) fn u32(&mut self) -> Result<u32, WireError> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn u64(&mut self) -> Result<u64, WireError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, WireError> {
         let b = self.take(8)?;
         Ok(u64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
 
-    fn i64(&mut self) -> Result<i64, WireError> {
+    pub(crate) fn i64(&mut self) -> Result<i64, WireError> {
         let b = self.take(8)?;
         Ok(i64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
 
-    fn f32(&mut self) -> Result<f32, WireError> {
+    pub(crate) fn f32(&mut self) -> Result<f32, WireError> {
         let b = self.take(4)?;
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn str(&mut self) -> Result<String, WireError> {
+    pub(crate) fn str(&mut self) -> Result<String, WireError> {
         let len = self.u16()? as usize;
         if len > MAX_WIRE_STRING_LEN {
             return Err(WireError::LimitExceeded("string"));
@@ -224,7 +236,7 @@ impl<'a> Reader<'a> {
             .map_err(|_| WireError::InvalidUtf8)
     }
 
-    fn opt_str(&mut self) -> Result<Option<String>, WireError> {
+    pub(crate) fn opt_str(&mut self) -> Result<Option<String>, WireError> {
         if self.bool()? {
             Ok(Some(self.str()?))
         } else {
@@ -838,5 +850,118 @@ mod tests {
             Err(WireError::UnsupportedVersion(99))
         );
         assert_eq!(SessionMessage::decode(&[]), Err(WireError::Truncated));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn roundtrip_slice_d1_combat_messages_and_weapon_table() {
+        assert_eq!(WeaponClass::ALL.len(), 7);
+        for class in WeaponClass::ALL {
+            let p = class.profile();
+            assert_ne!(p.lights, []);
+            assert_eq!(class.next_light(None), p.lights[0]);
+            for spec_id in p.lights {
+                let spec = spec_id.spec();
+                assert_eq!(spec.id, *spec_id);
+                assert_eq!(spec.weapon_class, Some(class));
+                assert_ne!(spec.hits, []);
+            }
+            assert!(p.heavy.spec().charge_max > 0);
+            assert!(p.skill.spec().focus > 0.0);
+        }
+
+        assert_eq!(WeaponClass::from_item_key("minecraft:iron_sword"), Some(WeaponClass::StraightSword));
+        assert_eq!(WeaponClass::from_item_key("guildmark:warden_greatsword"), Some(WeaponClass::Greatsword));
+        assert_eq!(WeaponClass::from_item_key("guildmark:silver_dagger"), Some(WeaponClass::Dagger));
+        assert_eq!(WeaponClass::from_item_key("minecraft:mace"), Some(WeaponClass::Hammer));
+        assert_eq!(WeaponClass::from_item_key("minecraft:trident"), Some(WeaponClass::Spear));
+        assert_eq!(WeaponClass::from_item_key("minecraft:diamond_pickaxe"), None);
+
+        let c2s_msgs = [
+            CombatC2S::StartMove {
+                move_id: MoveId::Roll,
+                seq: 7,
+                flags: MOVE_FLAG_MOVING,
+                yaw_deg: 135.5,
+            },
+            CombatC2S::ReleaseCharge {
+                seq: 8,
+                charge_ticks: 18,
+            },
+            CombatC2S::Strike {
+                seq: 8,
+                window: 0,
+                targets: vec![42, 99],
+            },
+            CombatC2S::DrinkFlask,
+            CombatC2S::WardfireInteract {
+                x: 120,
+                y: 84,
+                z: -48,
+                action: WardfireAction::Kindle,
+            },
+            CombatC2S::ToggleLockOn {
+                target_entity_id: Some(42),
+            },
+            CombatC2S::SetGuard {
+                guarding: true,
+                yaw_deg: -90.0,
+            },
+        ];
+        for msg in c2s_msgs {
+            assert_eq!(CombatC2S::decode(&msg.encode()), Ok(msg));
+        }
+
+        let s2c_msgs = [
+            CombatS2C::Vitals {
+                stamina: 82.0,
+                max_stamina: 100.0,
+                focus: 38.5,
+                max_focus: 40.0,
+                flask_charges: 3,
+                max_flask_charges: 3,
+                flask_owned: true,
+                guild_marks: 125,
+                flags: VITALS_IN_COMBAT | VITALS_GUARD_COUNTER,
+                ack_seq: 9,
+            },
+            CombatS2C::MoveEvent {
+                entity_id: 1,
+                move_id: MoveId::Riposte,
+                seq: 10,
+                status: MoveStatus::Override,
+                extra: 0,
+                critical_target: Some(42),
+            },
+            CombatS2C::StaggerEvent {
+                entity_id: 42,
+                ticks: 50,
+                kind: StaggerKind::Broken,
+            },
+            CombatS2C::WardfireEvent {
+                kind: WardfireEventKind::Kindled,
+                x: 120,
+                y: 84,
+                z: -48,
+                name: "Ambervale Wardfire".into(),
+                can_wait: true,
+                message: "Wardfire Kindled — Warden's Flask Granted".into(),
+                kindled_list: vec![WardfireSummary {
+                    x: 120,
+                    y: 84,
+                    z: -48,
+                    name: "Ambervale Wardfire".into(),
+                }],
+            },
+            CombatS2C::PurseEvent {
+                kind: PurseEventKind::Dropped,
+                amount: 250,
+                forfeited_amount: 40,
+                pos: Some([120, 84, -48]),
+            },
+        ];
+        for msg in s2c_msgs {
+            assert_eq!(CombatS2C::decode(&msg.encode()), Ok(msg));
+        }
     }
 }

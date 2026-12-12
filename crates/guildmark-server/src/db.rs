@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::catalog::{FIRST_CUSTOM_ID, default_catalog, placeholder_key};
 
 /// Highest Chronicle SQLite schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_V0001_NAME: &str = "V0001__initial";
 const MIGRATION_V0001_SQL: &str = r"
@@ -97,6 +97,33 @@ CREATE TABLE IF NOT EXISTS pending_block_mutations (
     status       TEXT NOT NULL CHECK (status IN ('IN_PROGRESS', 'COMMITTED')),
     created_at   INTEGER NOT NULL,
     committed_at INTEGER
+);
+";
+
+const MIGRATION_V0002_NAME: &str = "V0002__slice_d1";
+const MIGRATION_V0002_SQL: &str = r"
+ALTER TABLE player_profiles ADD COLUMN flask_owned INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS wardfires (
+    dimension   TEXT NOT NULL,
+    x           INTEGER NOT NULL,
+    y           INTEGER NOT NULL,
+    z           INTEGER NOT NULL,
+    name        TEXT NOT NULL,
+    kindled_by  TEXT NOT NULL,
+    kindled_at  INTEGER NOT NULL,
+    PRIMARY KEY (dimension, x, y, z)
+);
+
+CREATE TABLE IF NOT EXISTS player_purses (
+    uuid       TEXT PRIMARY KEY,
+    stamp      INTEGER NOT NULL,
+    dimension  TEXT NOT NULL,
+    x          INTEGER NOT NULL,
+    y          INTEGER NOT NULL,
+    z          INTEGER NOT NULL,
+    amount     INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 ";
 
@@ -186,8 +213,34 @@ pub struct PlayerProfile {
     pub max_stamina: f32,
     pub flask_charges: u8,
     pub max_flask_charges: u8,
+    pub flask_owned: bool,
     pub discovered_regions_mask: u32,
     pub last_region_id: i64,
+}
+
+/// Persistent world-wide kindled Wardfire record (`wardfires` table).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WardfireRecord {
+    pub dimension: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub name: String,
+    pub kindled_by: String,
+    pub kindled_at: i64,
+}
+
+/// Persistent unrecovered Death Purse record (`player_purses` table).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PurseRecord {
+    pub uuid: String,
+    pub stamp: i64,
+    pub dimension: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub amount: i64,
+    pub updated_at: i64,
 }
 
 /// Result of resolving a numeric wire/save ID through `registry_id_map`.
@@ -537,8 +590,10 @@ impl ChronicleDb {
     ) -> Result<PlayerProfile, DbError> {
         let now = unix_now_secs();
         self.conn.execute(
-            "INSERT OR IGNORE INTO player_profiles (uuid, username, last_seen_at)
-             VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO player_profiles
+                 (uuid, username, focus, max_focus, stamina, max_stamina,
+                  flask_charges, max_flask_charges, flask_owned, last_seen_at)
+             VALUES (?1, ?2, 40.0, 40.0, 100.0, 100.0, 0, 3, 0, ?3)",
             params![uuid, username, now],
         )?;
         self.conn.execute(
@@ -547,7 +602,7 @@ impl ChronicleDb {
         )?;
         self.conn.query_row(
             "SELECT uuid, username, rank, xp, guild_marks, hp, max_hp, focus, max_focus,
-                    stamina, max_stamina, flask_charges, max_flask_charges,
+                    stamina, max_stamina, flask_charges, max_flask_charges, flask_owned,
                     discovered_regions_mask, last_region_id
              FROM player_profiles WHERE uuid = ?1",
             params![uuid],
@@ -566,12 +621,214 @@ impl ChronicleDb {
                     max_stamina: r.get::<_, f64>(10)? as f32,
                     flask_charges: r.get::<_, i64>(11)? as u8,
                     max_flask_charges: r.get::<_, i64>(12)? as u8,
-                    discovered_regions_mask: r.get::<_, i64>(13)? as u32,
-                    last_region_id: r.get(14)?,
+                    flask_owned: r.get::<_, i64>(13)? != 0,
+                    discovered_regions_mask: r.get::<_, i64>(14)? as u32,
+                    last_region_id: r.get(15)?,
                 })
             },
         )
         .map_err(DbError::from)
+    }
+
+    /// Persists a player's Guild Marks, Warden's Flask ownership/charges, and RPG vitals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_player_combat_profile(
+        &self,
+        uuid: &str,
+        guild_marks: i64,
+        flask_owned: bool,
+        flask_charges: u8,
+        max_flask_charges: u8,
+        focus: f32,
+        stamina: f32,
+    ) -> Result<(), DbError> {
+        let now = unix_now_secs();
+        self.conn.execute(
+            "UPDATE player_profiles
+             SET guild_marks = ?2,
+                 flask_owned = ?3,
+                 flask_charges = ?4,
+                 max_flask_charges = ?5,
+                 focus = ?6,
+                 stamina = ?7,
+                 last_seen_at = ?8
+             WHERE uuid = ?1",
+            params![
+                uuid,
+                guild_marks,
+                i64::from(flask_owned),
+                i64::from(flask_charges),
+                i64::from(max_flask_charges),
+                f64::from(focus),
+                f64::from(stamina),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    // ── Wardfires (`wardfires` table) ────────────────────────────────────────────────────────────
+
+    /// Looks up a kindled Wardfire by dimension and exact block coordinates.
+    pub fn get_wardfire(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Result<Option<WardfireRecord>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT dimension, x, y, z, name, kindled_by, kindled_at
+                 FROM wardfires
+                 WHERE dimension = ?1 AND x = ?2 AND y = ?3 AND z = ?4",
+                params![dimension, x, y, z],
+                |r| {
+                    Ok(WardfireRecord {
+                        dimension: r.get(0)?,
+                        x: r.get(1)?,
+                        y: r.get(2)?,
+                        z: r.get(3)?,
+                        name: r.get(4)?,
+                        kindled_by: r.get(5)?,
+                        kindled_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Kindles a Wardfire world-wide (idempotent). Returns `true` if this call newly kindled it.
+    pub fn kindle_wardfire(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        name: &str,
+        kindled_by: &str,
+    ) -> Result<bool, DbError> {
+        let now = unix_now_secs();
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO wardfires (dimension, x, y, z, name, kindled_by, kindled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![dimension, x, y, z, name, kindled_by, now],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Lists all kindled Wardfires in a dimension ordered chronologically.
+    pub fn list_wardfires(&self, dimension: &str) -> Result<Vec<WardfireRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT dimension, x, y, z, name, kindled_by, kindled_at
+             FROM wardfires
+             WHERE dimension = ?1
+             ORDER BY kindled_at ASC, x ASC, z ASC",
+        )?;
+        let rows = stmt.query_map(params![dimension], |r| {
+            Ok(WardfireRecord {
+                dimension: r.get(0)?,
+                x: r.get(1)?,
+                y: r.get(2)?,
+                z: r.get(3)?,
+                name: r.get(4)?,
+                kindled_by: r.get(5)?,
+                kindled_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // ── Death Purses (`player_purses` table) ─────────────────────────────────────────────────────
+
+    /// Loads a player's active unrecovered Death Purse, if any.
+    pub fn load_player_purse(&self, uuid: &str) -> Result<Option<PurseRecord>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT uuid, stamp, dimension, x, y, z, amount, updated_at
+                 FROM player_purses WHERE uuid = ?1",
+                params![uuid],
+                |r| {
+                    Ok(PurseRecord {
+                        uuid: r.get(0)?,
+                        stamp: r.get(1)?,
+                        dimension: r.get(2)?,
+                        x: r.get(3)?,
+                        y: r.get(4)?,
+                        z: r.get(5)?,
+                        amount: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Replaces a player's active Death Purse in SQLite, returning any previously unrecovered amount
+    /// that was forfeited by dying again.
+    pub fn save_player_purse(
+        &mut self,
+        uuid: &str,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        amount: i64,
+    ) -> Result<(PurseRecord, i64), DbError> {
+        let now = unix_now_secs();
+        let tx = self.conn.transaction()?;
+        let prev: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT stamp, amount FROM player_purses WHERE uuid = ?1",
+                params![uuid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (next_stamp, forfeited) = match prev {
+            Some((s, a)) => (s.saturating_add(1), a),
+            None => (1, 0),
+        };
+        tx.execute(
+            "INSERT INTO player_purses (uuid, stamp, dimension, x, y, z, amount, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(uuid) DO UPDATE SET
+                 stamp = excluded.stamp,
+                 dimension = excluded.dimension,
+                 x = excluded.x,
+                 y = excluded.y,
+                 z = excluded.z,
+                 amount = excluded.amount,
+                 updated_at = excluded.updated_at",
+            params![uuid, next_stamp, dimension, x, y, z, amount, now],
+        )?;
+        tx.commit()?;
+        Ok((
+            PurseRecord {
+                uuid: uuid.to_owned(),
+                stamp: next_stamp,
+                dimension: dimension.to_owned(),
+                x,
+                y,
+                z,
+                amount,
+                updated_at: now,
+            },
+            forfeited,
+        ))
+    }
+
+    /// Removes a player's active Death Purse after recovery (or explicit clear).
+    pub fn delete_player_purse(&self, uuid: &str) -> Result<bool, DbError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM player_purses WHERE uuid = ?1", params![uuid])?;
+        Ok(deleted > 0)
     }
 
     /// Records a player visiting a region.
@@ -744,33 +1001,64 @@ fn read_schema_version(conn: &Connection) -> Result<u32, DbError> {
 }
 
 fn apply_migrations(conn: &mut Connection, existing_version: u32) -> Result<(), DbError> {
-    let checksum_v1 = format!("{:016x}", fnv1a_str(MIGRATION_V0001_SQL));
-    if existing_version >= 1 {
-        let recorded: Option<String> = conn
-            .query_row(
-                "SELECT checksum FROM schema_migrations WHERE version = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(found) = recorded
-            && found != checksum_v1
-        {
-            return Err(DbError::MigrationChecksumMismatch {
-                version: 1,
-                expected: checksum_v1,
-                found,
-            });
-        }
-        return Ok(());
-    }
+    let migrations: [(u32, &str, &str); 2] = [
+        (1, MIGRATION_V0001_NAME, MIGRATION_V0001_SQL),
+        (2, MIGRATION_V0002_NAME, MIGRATION_V0002_SQL),
+    ];
 
+    for (version, name, sql) in migrations {
+        let checksum = format!("{:016x}", fnv1a_str(sql));
+        if existing_version >= version {
+            let recorded: Option<String> = conn
+                .query_row(
+                    "SELECT checksum FROM schema_migrations WHERE version = ?1",
+                    params![i64::from(version)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(found) = recorded
+                && found != checksum
+            {
+                return Err(DbError::MigrationChecksumMismatch {
+                    version,
+                    expected: checksum,
+                    found,
+                });
+            }
+            continue;
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at, checksum)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![i64::from(version), name, unix_now_secs(), checksum],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Helper strictly for unit testing `V0001 -> V0002` upgrade + pre-migration backup.
+#[cfg(test)]
+pub(crate) fn create_v1_chronicle_for_test(world_dir: &Path) -> Result<(), DbError> {
+    let gm_dir = world_dir.join("guildmark");
+    fs::create_dir_all(&gm_dir)?;
+    let mut conn = Connection::open(gm_dir.join("chronicle.sqlite"))?;
+    configure_connection(&conn)?;
+    let checksum_v1 = format!("{:016x}", fnv1a_str(MIGRATION_V0001_SQL));
     let tx = conn.transaction()?;
     tx.execute_batch(MIGRATION_V0001_SQL)?;
     tx.execute(
         "INSERT INTO schema_migrations (version, name, applied_at, checksum)
          VALUES (1, ?1, ?2, ?3)",
         params![MIGRATION_V0001_NAME, unix_now_secs(), checksum_v1],
+    )?;
+    tx.execute(
+        "INSERT INTO player_profiles (uuid, username, guild_marks, last_seen_at)
+         VALUES ('legacy-u1', 'OldWarden', 350, 1000)",
+        [],
     )?;
     tx.commit()?;
     Ok(())
