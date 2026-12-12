@@ -7,6 +7,11 @@
 #![forbid(unsafe_code)]
 
 pub mod combat;
+pub mod d2_contracts;
+pub mod d3_world;
+pub mod d4_story;
+pub mod d5_sea;
+pub mod d6_empire;
 pub use combat::*;
 
 use guildmark_world::RegionKind;
@@ -45,9 +50,15 @@ pub const CHANNEL_SETTLEMENT: &str = "guildmark:settlement";
 pub const CHANNEL_AUDIO_ATMO: &str = "guildmark:audio_atmo";
 /// Sidecar TTI ping/pong, Solo pause control, Co-Op peer state, clean shutdown warnings.
 pub const CHANNEL_SESSION: &str = "guildmark:session";
+/// Walled Capitals, Lairs, Field Bosses, Factions, Companions, Parties & Hollow Crown Story (Slice D4).
+pub const CHANNEL_STORY: &str = "guildmark:story";
+/// Constructible/sailable Ships, Outer Sea Archipelagos, Cooking, Seasons & Abyss/Aether (Slice D5).
+pub const CHANNEL_SEA: &str = "guildmark:sea";
+/// 5-Era Living Empire, Realms, Vassals, Dynasties, Wars & Era V World-Wonders (Slice D6).
+pub const CHANNEL_EMPIRE: &str = "guildmark:empire";
 
-/// All 10 canonical Guildmark channels.
-pub const ALL_CHANNELS: [&str; 10] = [
+/// All 13 canonical Guildmark channels.
+pub const ALL_CHANNELS: [&str; 13] = [
     CHANNEL_HELLO,
     CHANNEL_REGISTRY_SYNC,
     CHANNEL_BOOTSTRAP,
@@ -58,6 +69,9 @@ pub const ALL_CHANNELS: [&str; 10] = [
     CHANNEL_SETTLEMENT,
     CHANNEL_AUDIO_ATMO,
     CHANNEL_SESSION,
+    CHANNEL_STORY,
+    CHANNEL_SEA,
+    CHANNEL_EMPIRE,
 ];
 
 /// Binary wire decoding error.

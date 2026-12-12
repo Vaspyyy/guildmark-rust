@@ -11,14 +11,20 @@
 
 pub mod catalog;
 pub mod combat;
+pub mod d2_contracts;
+pub mod d3_world;
+pub mod d4_story;
+pub mod d5_sea;
+pub mod d6_empire;
 pub mod db;
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use guildmark_protocol::d6_empire::{EmpireC2S, EmpireS2C};
 use guildmark_protocol::{
     AudioAtmoS2C, BootstrapS2C, CombatS2C, HelloPayload, MoveId, PROTOCOL_VERSION, PurseEventKind,
     RegistryKind, RegistrySyncS2C, WardfireAction, WardfireEventKind, WardfireSummary, WeaponClass,
@@ -32,6 +38,11 @@ use crate::combat::{
     PlayerCombatState, PlayerTickOutput, StartMoveResult, StrikeContext, ValidatedStrike,
     WARDFIRE_FOE_RESET_RADIUS, make_purse_event,
 };
+use crate::d2_contracts::{ContractAndAtlasEngine, ContractPoolCatalog};
+use crate::d3_world::{LivingWorldEngine, OffscreenTickStats};
+use crate::d4_story::StoryAndBossEngine;
+use crate::d5_sea::{SeaAndSeasonEngine, SeaTickOutput, WaterSample};
+use crate::d6_empire::{EmpireEngine, EmpireOutcome};
 use crate::db::{ChronicleDb, DbError, PendingBlockMutation, RegionVisit, WardfireRecord};
 
 /// Minimum time between region transition broadcasts for the same player (anti-jitter).
@@ -88,12 +99,17 @@ pub struct GuildmarkServer {
     chronicle_id: String,
     seed: i64,
     worldgen_version: u32,
-    world_era: u8,
-    built_wonders_mask: u64,
+    world_era: AtomicU8,
+    built_wonders_mask: AtomicU64,
     db: Mutex<ChronicleDb>,
     registry_sync_cache: Mutex<RegistrySyncS2C>,
     player_regions: Mutex<HashMap<String, TrackedPlayerRegion>>,
     combat: Mutex<CombatEngine>,
+    contracts: Mutex<ContractAndAtlasEngine>,
+    living_world: Mutex<LivingWorldEngine>,
+    story: Mutex<StoryAndBossEngine>,
+    sea: Mutex<SeaAndSeasonEngine>,
+    empire: Mutex<EmpireEngine>,
     solo_paused: AtomicBool,
     recovered_mutations: usize,
 }
@@ -127,20 +143,58 @@ impl GuildmarkServer {
         let stored_id = db
             .get_meta("chronicle_id")?
             .unwrap_or_else(|| chronicle_id.clone());
+        let stored_era = db
+            .get_meta("world_era")?
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(world_era);
+        let stored_mask = db
+            .get_meta("built_wonders_mask")?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(built_wonders_mask);
+        let contracts = ContractAndAtlasEngine::load_from_db(
+            db.conn(),
+            seed,
+            ContractPoolCatalog::load_default(),
+        )?;
+        let living_world = LivingWorldEngine::load_from_db(db.conn())?;
+        let story = StoryAndBossEngine::load_from_conn(seed, db.conn())?;
+        let sea = SeaAndSeasonEngine::load_from_db(db.conn(), seed, None)?;
+        let empire = EmpireEngine::load_from_db(db.conn())?;
+        let effective_era = stored_era.max(empire.world_era()).clamp(1, 5);
+        let effective_mask = stored_mask | empire.built_wonders_mask();
 
         Ok(Self {
             chronicle_id: stored_id,
             seed,
             worldgen_version,
-            world_era,
-            built_wonders_mask,
+            world_era: AtomicU8::new(effective_era),
+            built_wonders_mask: AtomicU64::new(effective_mask),
             db: Mutex::new(db),
             registry_sync_cache: Mutex::new(registry_sync),
             player_regions: Mutex::new(HashMap::new()),
             combat: Mutex::new(CombatEngine::new()),
+            contracts: Mutex::new(contracts),
+            living_world: Mutex::new(living_world),
+            story: Mutex::new(story),
+            sea: Mutex::new(sea),
+            empire: Mutex::new(empire),
             solo_paused: AtomicBool::new(false),
             recovered_mutations,
         })
+    }
+
+    /// Global highest World Era (`1..=5`) for live `punypumpkin:continental_lod` v3 synchronization.
+    #[inline]
+    #[must_use]
+    pub fn world_era(&self) -> u8 {
+        self.world_era.load(Ordering::Relaxed)
+    }
+
+    /// Global 64-bit completed Era V World-Wonder bitmask for live `continental_lod` v3 sync.
+    #[inline]
+    #[must_use]
+    pub fn built_wonders_mask(&self) -> u64 {
+        self.built_wonders_mask.load(Ordering::Relaxed)
     }
 
     /// Number of crashed `IN_PROGRESS` block mutations replayed cleanly on startup.
@@ -279,8 +333,8 @@ impl GuildmarkServer {
 
         let bootstrap = BootstrapS2C {
             chronicle_id: self.chronicle_id.clone(),
-            world_era: self.world_era,
-            built_wonders_mask: self.built_wonders_mask,
+            world_era: self.world_era(),
+            built_wonders_mask: self.built_wonders_mask(),
             current_region_id: region_id,
             current_region_kind: kind,
             current_region_name: name.clone(),
@@ -1176,12 +1230,275 @@ impl GuildmarkServer {
             .pending_block_mutations()
     }
 
-    /// Runs a Barrier Checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)` + atomic backup) on shutdown.
-    pub fn shutdown(&self) -> Result<u64, DbError> {
+    // ── Slice D2: Guild Contracts, Ranks, Exploration, Relics & Parchment World Map ──────────────
+
+    /// Runs a read-only closure against the authoritative Slice D2 [`ContractAndAtlasEngine`].
+    pub fn with_contracts<R>(&self, f: impl FnOnce(&ContractAndAtlasEngine) -> R) -> R {
+        let contracts = self
+            .contracts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&contracts)
+    }
+
+    /// Runs a mutating closure against the authoritative Slice D2 [`ContractAndAtlasEngine`].
+    pub fn with_contracts_mut<R>(&self, f: impl FnOnce(&mut ContractAndAtlasEngine) -> R) -> R {
+        let mut contracts = self
+            .contracts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut contracts)
+    }
+
+    /// Persists the Slice D2 Contracts, Ranks, Relics, Tales & World Map state into `chronicle.sqlite`.
+    pub fn contracts_save(&self) -> Result<(), DbError> {
+        let contracts = self
+            .contracts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let db = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        contracts.save_to_db(db.conn())?;
+        Ok(())
+    }
+
+    // ── Slice D3: Off-Screen Living World, Villages, Townsfolk, Dialogue, Markets & Sieges ───────
+
+    /// Runs a read-only closure against the authoritative Slice D3 [`LivingWorldEngine`].
+    pub fn with_living_world<R>(&self, f: impl FnOnce(&LivingWorldEngine) -> R) -> R {
+        let lw = self
+            .living_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&lw)
+    }
+
+    /// Runs a mutating closure against the authoritative Slice D3 [`LivingWorldEngine`].
+    pub fn with_living_world_mut<R>(&self, f: impl FnOnce(&mut LivingWorldEngine) -> R) -> R {
+        let mut lw = self
+            .living_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut lw)
+    }
+
+    /// Runs one zero-allocation staggered off-screen living world simulation tick across all villages.
+    pub fn living_world_tick_offscreen(
+        &self,
+        world_tick: u64,
+        day_time_ticks: u32,
+        season_index: u8,
+        day_in_season: u16,
+        season_length: u16,
+    ) -> OffscreenTickStats {
+        self.living_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick_offscreen(
+                world_tick,
+                day_time_ticks,
+                season_index,
+                day_in_season,
+                season_length,
+            )
+    }
+
+    /// Persists the Slice D3 Living World villages, townsfolk, markets, caravans, roads,
+    /// homesteads, festivals, and sieges into `chronicle.sqlite`.
+    pub fn living_world_save(&self) -> Result<(), DbError> {
+        let lw = self
+            .living_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut db = self
             .db
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lw.save_to_db(db.conn_mut())?;
+        Ok(())
+    }
+
+    // ── Slice D4: Walled Capitals, Lairs, Field Bosses, Factions, Companions & Hollow Crown ──────
+
+    /// Runs a read-only closure against the authoritative Slice D4 [`StoryAndBossEngine`].
+    pub fn with_story<R>(&self, f: impl FnOnce(&StoryAndBossEngine) -> R) -> R {
+        let story = self
+            .story
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&story)
+    }
+
+    /// Runs a mutating closure against the authoritative Slice D4 [`StoryAndBossEngine`].
+    pub fn with_story_mut<R>(&self, f: impl FnOnce(&mut StoryAndBossEngine) -> R) -> R {
+        let mut story = self
+            .story
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut story)
+    }
+
+    /// Persists Slice D4 Capitals, Lairs, Boss Encounters, Loot, Factions, Companions, Parties,
+    /// and Hollow Crown Story Flags into `chronicle.sqlite`.
+    pub fn story_save(&self) -> Result<(), DbError> {
+        let story = self
+            .story
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let db = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        story.save_to_conn(db.conn())?;
+        Ok(())
+    }
+
+    // ── Slice D5: Ships, Outer Sea Archipelagos, Vehicles, Cooking, Seasons & Deep Abyss ─────────
+
+    /// Runs a read-only closure against the authoritative Slice D5 [`SeaAndSeasonEngine`].
+    pub fn with_sea<R>(&self, f: impl FnOnce(&SeaAndSeasonEngine) -> R) -> R {
+        let sea = self
+            .sea
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&sea)
+    }
+
+    /// Runs a mutating closure against the authoritative Slice D5 [`SeaAndSeasonEngine`].
+    pub fn with_sea_mut<R>(&self, f: impl FnOnce(&mut SeaAndSeasonEngine) -> R) -> R {
+        let mut sea = self
+            .sea
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut sea)
+    }
+
+    /// Advances Slice D5 20 Hz ship kinematics, Co-Op crew sync, cooking buffs, seasons, and Abyss state.
+    pub fn sea_tick_20hz<F>(&self, water_probe: F) -> SeaTickOutput
+    where
+        F: FnMut(f64, f64) -> WaterSample,
+    {
+        self.sea
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick_20hz(water_probe)
+    }
+
+    /// Persists the complete Slice D5 maritime/cooking/season/abyss state into `chronicle.sqlite`.
+    pub fn sea_save(&self) -> Result<(), DbError> {
+        let sea = self
+            .sea
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let db = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sea.save_to_db(db.conn())?;
+        Ok(())
+    }
+
+    // ── Slice D6: 5-Era Living Empire, Realms, Vassals, Dynasties, Wars & World-Wonders ──────────
+
+    /// Dispatches an incoming `guildmark:empire` (`EmpireC2S`) request, persists updated state &
+    /// crash-safe `pending_block_mutations` to SQLite, and synchronizes `(world_era, built_wonders_mask)`.
+    pub fn empire_handle_c2s(
+        &self,
+        actor_uuid: &str,
+        actor_name: &str,
+        msg: &EmpireC2S,
+        day: i64,
+    ) -> Result<EmpireOutcome, DbError> {
+        let mut empire = self
+            .empire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcome = empire.handle_c2s(actor_uuid, actor_name, msg, day);
+        if outcome.ok {
+            let mut db = self
+                .db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            empire.save_to_db(db.conn_mut())?;
+            let _ = empire.record_pending_mutations(db.conn_mut())?;
+            if let Some((era, mask)) = outcome.lod_sync {
+                let effective_era = self.world_era().max(era).clamp(1, 5);
+                let effective_mask = self.built_wonders_mask() | mask;
+                self.world_era.store(effective_era, Ordering::Relaxed);
+                self.built_wonders_mask
+                    .store(effective_mask, Ordering::Relaxed);
+                db.set_meta("world_era", &effective_era.to_string())?;
+                db.set_meta("built_wonders_mask", &effective_mask.to_string())?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Advances daily Living Empire simulation (taxes, vassal tributes, council decrees, war fronts)
+    /// and persists updated state to SQLite.
+    pub fn empire_tick_day(&self, day: i64) -> Result<Vec<EmpireS2C>, DbError> {
+        let mut empire = self
+            .empire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let events = empire.tick_day(day);
+        if !events.is_empty() {
+            let mut db = self
+                .db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            empire.save_to_db(db.conn_mut())?;
+        }
+        Ok(events)
+    }
+
+    /// Builds a complete `EmpireS2C::OverviewSnapshot` for `realm_id` (or the primary realm if `None`).
+    #[must_use]
+    pub fn empire_overview_snapshot(&self, realm_id: Option<i64>) -> EmpireS2C {
+        self.empire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .build_overview_snapshot(realm_id)
+    }
+
+    /// Runs a Barrier Checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)` + atomic backup) on shutdown.
+    pub fn shutdown(&self) -> Result<u64, DbError> {
+        let contracts = self
+            .contracts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let living_world = self
+            .living_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let story = self
+            .story
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sea = self
+            .sea
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let empire = self
+            .empire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut db = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        contracts.save_to_db(db.conn())?;
+        living_world.save_to_db(db.conn_mut())?;
+        story.save_to_conn(db.conn())?;
+        sea.save_to_db(db.conn())?;
+        empire.save_to_db(db.conn_mut())?;
+        drop(empire);
+        drop(sea);
+        drop(story);
+        drop(living_world);
+        drop(contracts);
         let (epoch, _) = db.barrier_checkpoint()?;
         Ok(epoch)
     }
@@ -1345,17 +1662,28 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v2_migration_creates_pre_migration_backup_and_preserves_legacy_profile() {
-        let dir = temp_world("v1_to_v2");
+    fn v1_to_v7_migration_creates_pre_migration_backup_and_preserves_legacy_profile() {
+        let dir = temp_world("v1_to_v7");
         assert!(db::create_v1_chronicle_for_test(&dir).is_ok());
 
         let opened = ChronicleDb::open(&dir, "legacy-chronicle", 42_4242, 2, 1, 0);
         assert!(opened.is_ok(), "upgrade failed: {:?}", opened.err());
         if let Ok(db) = opened {
-            assert_eq!(db.schema_version(), 2);
-            // Automatic pre-migration-v1.sqlite backup must exist before V0002 applied!
+            assert_eq!(db.schema_version(), 7);
+            assert_eq!(db.schema_version(), db::CURRENT_SCHEMA_VERSION);
+            // Automatic pre-migration-v1.sqlite backup must exist before V0002..V0007 applied!
             let pre_backup = db.backups_dir().join("pre-migration-v1.sqlite");
             assert!(pre_backup.is_file(), "missing {}", pre_backup.display());
+
+            // Verify pre-migration backup itself is a valid V1 SQLite snapshot.
+            let backup_conn = rusqlite::Connection::open(&pre_backup);
+            assert!(backup_conn.is_ok());
+            if let Ok(bconn) = backup_conn {
+                let backup_ver: i64 = bconn
+                    .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+                    .unwrap_or(-1);
+                assert_eq!(backup_ver, 1);
+            }
 
             // Legacy player row survived intact with default flask_owned=false.
             let legacy = db.load_or_create_player("legacy-u1", "OldWarden");
@@ -1364,7 +1692,72 @@ mod tests {
                 assert_eq!(p.guild_marks, 350);
                 assert!(!p.flask_owned);
             }
+
+            // Verify all 7 schema_migrations rows and representative D2..D6 tables exist.
+            let applied_count: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                .unwrap_or(0);
+            assert_eq!(applied_count, 7);
+
+            for table in [
+                "wardfires",
+                "player_purses",
+                "guild_ranks",
+                "active_contracts",
+                "map_fog_tiles",
+                "villages",
+                "townsfolk",
+                "village_markets",
+                "capital_states",
+                "boss_encounters",
+                "story_flags",
+                "ships",
+                "ship_crew",
+                "world_season",
+                "abyss_progress",
+                "empire_realms",
+                "world_wonders",
+            ] {
+                let exists: bool = db
+                    .conn()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        rusqlite::params![table],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                assert!(exists, "missing migrated table `{table}`");
+            }
         }
+
+        // Reopen through full GuildmarkServer facade to prove all D2..D6 engines load cleanly from V7.
+        let srv = GuildmarkServer::open(&dir, 42_4242, 2, 1, 0);
+        assert!(srv.is_ok(), "GuildmarkServer::open failed: {:?}", srv.err());
+        if let Ok(srv) = srv {
+            assert_eq!(srv.world_era(), 1);
+            assert_eq!(srv.built_wonders_mask(), 0);
+            assert!(srv.shutdown().is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_to_v7_migration_creates_pre_migration_v2_backup_and_preserves_wardfires() {
+        let dir = temp_world("v2_to_v7");
+        assert!(db::create_v2_chronicle_for_test(&dir).is_ok());
+
+        let opened = ChronicleDb::open(&dir, "legacy-v2-chronicle", 42_4242, 2, 1, 0);
+        assert!(opened.is_ok(), "v2->v7 upgrade failed: {:?}", opened.err());
+        if let Ok(db) = opened {
+            assert_eq!(db.schema_version(), 7);
+            let pre_backup = db.backups_dir().join("pre-migration-v2.sqlite");
+            assert!(pre_backup.is_file(), "missing {}", pre_backup.display());
+            let wf = db.get_wardfire("minecraft:overworld", 12, 72, -8);
+            assert!(wf.as_ref().is_ok_and(|r| r.as_ref().is_some_and(|w| w.name == "Legacy Hearth")));
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1590,6 +1983,169 @@ mod tests {
                 pos: Some([35, 80, 35]),
             })
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d2_to_d6_full_server_facade_and_persistence_roundtrip() {
+        use guildmark_protocol::d2_contracts::PinKind;
+        use guildmark_protocol::d5_sea::ShipClass;
+        use guildmark_protocol::d6_empire::{CharterPath, EmpireC2S, FealtyTier, WonderKind};
+
+        let dir = temp_world("d2_d6_roundtrip");
+        let wonder_bit: u8 = 3;
+        {
+            let srv_res = GuildmarkServer::open(&dir, 42_4242, 2, 1, 0);
+            assert!(srv_res.is_ok(), "open failed: {:?}", srv_res.err());
+            let Ok(srv) = srv_res else { return };
+
+            // D2: Place a shared parchment map pin & grant Guild Marks + XP.
+            srv.with_contracts_mut(|c| {
+                let _ = c.grant_guild_xp_and_marks("u-host", 500, 250);
+                let _ = c.place_pin(
+                    "u-host",
+                    PinKind::Custom,
+                    120,
+                    -40,
+                    0x00F0_C850,
+                    "Amber Watch".into(),
+                    true,
+                );
+            });
+
+            // D3: Seed deterministic villages & run offscreen tick.
+            let stats = srv.with_living_world_mut(|lw| {
+                lw.seed_deterministic_world(42_4242, 16);
+                lw.tick_offscreen(2_000, 2_000, 0, 1, 9)
+            });
+            assert!(stats.villages_stepped > 0);
+
+            // D4: Record a Hollow Crown world story flag.
+            srv.with_story_mut(|s| {
+                s.set_story_flag("chronicle.warden_sworn", "true");
+            });
+
+            // D5: Construct a Caravel ship & advance 1 season day.
+            let ship_id = srv.with_sea_mut(|sea| {
+                let (id, _, _) = sea.construct_ship(
+                    "u-host",
+                    ShipClass::Caravel,
+                    "Dawnbreaker",
+                    [500.0, 63.0, -300.0],
+                    0.0,
+                );
+                let _ = sea.advance_days(1);
+                id
+            });
+            assert!(ship_id > 0);
+
+            // D6: Found Realm, advance to Era V, commission & complete World-Wonder -> updates live LOD!
+            let found = srv.empire_handle_c2s(
+                "u-host",
+                "HostWarden",
+                &EmpireC2S::FoundRealm {
+                    name: "Highcrown".into(),
+                    path: CharterPath::Martial,
+                    capital_pos: [0, 80, 0],
+                },
+                1,
+            );
+            assert!(found.as_ref().is_ok_and(|o| o.ok));
+            let _ = srv.empire_handle_c2s(
+                "u-host",
+                "HostWarden",
+                &EmpireC2S::TreasuryTransfer {
+                    realm_id: 1,
+                    deposit: true,
+                    amount: 50_000,
+                },
+                1,
+            );
+            for (i, name) in ["Oakhaven", "Redmill", "Stoneford"].iter().enumerate() {
+                let _ = srv.empire_handle_c2s(
+                    "u-host",
+                    "HostWarden",
+                    &EmpireC2S::AnnexVassal {
+                        realm_id: 1,
+                        settlement_name: (*name).into(),
+                        fealty: FealtyTier::Vassal,
+                        pos: [(i as i32 + 1) * 200, 75, 0],
+                    },
+                    1,
+                );
+            }
+            for _ in 0..4 {
+                let _ = srv.empire_handle_c2s(
+                    "u-host",
+                    "HostWarden",
+                    &EmpireC2S::ElevateCityTier { realm_id: 1 },
+                    1,
+                );
+            }
+            // Boost prosperity via daily ticks so Era I -> V ascends cleanly.
+            for day in 2..=60 {
+                let _ = srv.empire_tick_day(day);
+            }
+            for _ in 0..4 {
+                let _ = srv.empire_handle_c2s(
+                    "u-host",
+                    "HostWarden",
+                    &EmpireC2S::AdvanceEra { realm_id: 1 },
+                    61,
+                );
+            }
+            let comm = srv.empire_handle_c2s(
+                "u-host",
+                "HostWarden",
+                &EmpireC2S::CommissionWonder {
+                    realm_id: 1,
+                    kind: WonderKind::SovereignBeaconSpire,
+                    name: "Spire of Dawn".into(),
+                    wonder_bit,
+                    anchor_pos: [100, 80, 100],
+                },
+                61,
+            );
+            assert!(comm.as_ref().is_ok_and(|o| o.ok));
+            let built = srv.empire_handle_c2s(
+                "u-host",
+                "HostWarden",
+                &EmpireC2S::ContributeWonder {
+                    wonder_id: 1,
+                    materials: 100_000,
+                    marks: 0,
+                },
+                61,
+            );
+            assert!(built.as_ref().is_ok_and(|o| o.ok));
+            assert_eq!(srv.world_era(), 5);
+            assert_ne!(srv.built_wonders_mask() & (1u64 << wonder_bit), 0);
+            // Wonder construction must have journaled crash-safe pending_block_mutations rows!
+            assert_ne!(srv.pending_block_mutations().unwrap_or_default().len(), 0);
+
+            // Clean Barrier Checkpoint shutdown persists all D2..D6 engines.
+            assert!(srv.shutdown().is_ok());
+        }
+
+        // Reopen fresh server from disk -> verify every slice survived cleanly.
+        let reopened = GuildmarkServer::open(&dir, 42_4242, 2, 1, 0);
+        assert!(reopened.is_ok(), "reopen failed: {:?}", reopened.err());
+        if let Ok(srv) = reopened {
+            assert_eq!(srv.world_era(), 5);
+            assert_ne!(srv.built_wonders_mask() & (1u64 << wonder_bit), 0);
+            assert!(srv.recovered_mutations() >= 1);
+            let rank = srv.with_contracts(|c| c.rank_of("u-host"));
+            assert!(rank.level >= 2, "expected level-up from 250 XP, got {rank:?}");
+            assert_eq!(rank.guild_marks, 500);
+            assert_eq!(
+                srv.with_story(|s| s.story_flag("chronicle.warden_sworn").map(ToOwned::to_owned)),
+                Some("true".to_owned())
+            );
+            assert!(srv.with_sea(|sea| sea.ship_kinematics(1).is_some()));
+            assert!(srv.with_living_world(|lw| lw.village_summary(1).is_some()));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

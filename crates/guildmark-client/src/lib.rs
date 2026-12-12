@@ -11,6 +11,11 @@
 
 pub mod atmosphere;
 pub mod combat;
+pub mod d2_contracts;
+pub mod d3_world;
+pub mod d4_story;
+pub mod d5_sea;
+pub mod d6_empire;
 pub mod hud;
 pub mod music;
 pub mod registry;
@@ -19,6 +24,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use guildmark_assets::{AssetError, GuildmarkAssets};
+use guildmark_protocol::d2_contracts::{QuestS2C, WorldMapS2C};
+use guildmark_protocol::d3_world::{DialogueS2C, SettlementS2C};
+use guildmark_protocol::d4_story::StoryS2C;
+use guildmark_protocol::d5_sea::SeaS2C;
+use guildmark_protocol::d6_empire::EmpireS2C;
 use guildmark_protocol::{
     AudioAtmoS2C, BootstrapS2C, CombatS2C, HelloPayload, PROTOCOL_VERSION, RegistrySyncS2C,
     SessionMessage, WireError,
@@ -27,6 +37,11 @@ use guildmark_world::region_subtitle;
 
 use crate::atmosphere::FogAtmosphereState;
 use crate::combat::CombatClientState;
+use crate::d2_contracts::ContractsAndMapClientState;
+use crate::d3_world::LivingWorldClientState;
+use crate::d4_story::StoryAndBossClientState;
+use crate::d5_sea::SeaAndSeasonClientState;
+use crate::d6_empire::EmpireClientState;
 use crate::hud::{RegionBannerFrame, RegionBannerState, RpgHudState};
 use crate::music::{DEFAULT_CROSSFADE_SECS, MusicController};
 use crate::registry::ClientRegistry;
@@ -73,6 +88,36 @@ pub enum ClientEvent {
         summary: String,
         sfx_cue: Option<String>,
     },
+    QuestUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+    },
+    WorldMapUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+    },
+    DialogueUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+    },
+    SettlementUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+    },
+    StoryUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+        music_key: Option<String>,
+    },
+    SeaUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+    },
+    EmpireUpdated {
+        summary: String,
+        sfx_cue: Option<String>,
+        lod_refresh: Option<(u8, u64)>,
+    },
     ShutdownWarning(String),
 }
 
@@ -84,6 +129,11 @@ pub struct GuildmarkClientState {
     pub banner: RegionBannerState,
     pub hud: RpgHudState,
     pub combat: CombatClientState,
+    pub contracts: ContractsAndMapClientState,
+    pub living_world: LivingWorldClientState,
+    pub story: StoryAndBossClientState,
+    pub sea: SeaAndSeasonClientState,
+    pub empire: EmpireClientState,
     pub music: MusicController,
     pub protocol_accepted: bool,
     pub server_crate_rev: Option<String>,
@@ -109,6 +159,11 @@ impl GuildmarkClientState {
             banner: RegionBannerState::default(),
             hud: RpgHudState::default(),
             combat: CombatClientState::default(),
+            contracts: ContractsAndMapClientState::new(),
+            living_world: LivingWorldClientState::new(),
+            story: StoryAndBossClientState::new(),
+            sea: SeaAndSeasonClientState::default(),
+            empire: EmpireClientState::new(),
             music: MusicController::new(),
             protocol_accepted: false,
             server_crate_rev: None,
@@ -139,6 +194,11 @@ impl GuildmarkClientState {
         self.banner = RegionBannerState::default();
         self.hud = RpgHudState::default();
         self.combat = CombatClientState::default();
+        self.contracts = ContractsAndMapClientState::new();
+        self.living_world = LivingWorldClientState::new();
+        self.story = StoryAndBossClientState::new();
+        self.sea = SeaAndSeasonClientState::default();
+        self.empire = EmpireClientState::new();
         self.music.request_track(None, 1.0, self.assets.as_ref());
         self.protocol_accepted = false;
         self.server_crate_rev = None;
@@ -151,6 +211,14 @@ impl GuildmarkClientState {
         self.banner.tick(dt_secs);
         self.hud.tick(dt_secs);
         self.combat.tick(dt_secs);
+        self.contracts.tick(dt_secs);
+        self.living_world.tick(dt_secs);
+        for cue in self.living_world.drain_sfx_cues() {
+            let _ = self.music.play_cue(&cue, 0.85, self.assets.as_ref());
+        }
+        self.story.tick(dt_secs);
+        self.sea.tick(dt_secs);
+        self.empire.tick(dt_secs);
         self.music.tick(dt_secs);
     }
 
@@ -208,6 +276,8 @@ impl GuildmarkClientState {
         self.hud.chronicle_id.clone_from(&boot.chronicle_id);
         self.hud.world_era = boot.world_era;
         self.hud.built_wonders_mask = boot.built_wonders_mask;
+        self.empire
+            .apply_bootstrap_lod(boot.world_era, boot.built_wonders_mask);
         self.hud.player_rank = boot.player_rank;
         self.hud.xp = boot.xp;
         self.hud.guild_marks = boot.guild_marks;
@@ -425,6 +495,523 @@ impl GuildmarkClientState {
         Ok(ClientEvent::CombatUpdated {
             summary,
             sfx_cue: cue.map(ToOwned::to_owned),
+        })
+    }
+
+    /// Processes an authoritative Slice D2 `guildmark:quest` server payload, updating Guild Rank/XP,
+    /// Quest Board offers, active Contract Ledger, Relics, Tales, and ambient lantern cues.
+    pub fn handle_quest(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = QuestS2C::decode(bytes)?;
+        let summary = match &msg {
+            QuestS2C::RankSync(r) => format!(
+                "quest rank={:?} lvl={} xp={} marks={}",
+                r.rank, r.level, r.xp, r.guild_marks
+            ),
+            QuestS2C::BoardListings {
+                board_name, offers, ..
+            } => format!("quest board=\"{board_name}\" offers={}", offers.len()),
+            QuestS2C::LedgerSync {
+                active,
+                relics,
+                tales,
+                ..
+            } => format!(
+                "quest ledger active={} relics={} tales={}",
+                active.len(),
+                relics.len(),
+                tales.len()
+            ),
+            QuestS2C::ContractUpdated { contract, .. } => format!(
+                "quest contract={} {}/{}",
+                contract.contract_id, contract.progress, contract.required_count
+            ),
+            QuestS2C::ContractCompleted { payout, .. } => format!(
+                "quest completed id={} +{}xp +{}marks",
+                payout.contract_id, payout.xp_awarded, payout.marks_awarded
+            ),
+            QuestS2C::ContractRemoved {
+                contract_id,
+                status,
+                ..
+            } => format!("quest removed id={contract_id} status={status:?}"),
+            QuestS2C::RelicAwarded { relic, .. } => {
+                format!(
+                    "quest relic=\"{}\" rarity={:?}",
+                    relic.display_name, relic.rarity
+                )
+            }
+            QuestS2C::TaleRecorded { tale, .. } => {
+                format!("quest tale=\"{}\" status={:?}", tale.title, tale.status)
+            }
+            QuestS2C::LampAndAmbience { lamps, ambience } => format!(
+                "quest lamps={} ambience={}",
+                lamps.len(),
+                ambience.as_ref().map_or("none", |a| a.sound_event.as_str())
+            ),
+            QuestS2C::ActionRejected { message, .. } => format!("quest rejected \"{message}\""),
+        };
+        let cue = self.contracts.apply_quest_s2c(&msg);
+        if let QuestS2C::RankSync(r)
+        | QuestS2C::LedgerSync { rank: r, .. }
+        | QuestS2C::ContractCompleted { rank: r, .. } = &msg
+        {
+            self.hud.player_rank = r.level;
+            self.hud.xp = r.xp;
+            self.hud.guild_marks = r.guild_marks;
+        }
+        if let Some(ref event_name) = cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        Ok(ClientEvent::QuestUpdated {
+            summary,
+            sfx_cue: cue,
+        })
+    }
+
+    /// Processes an authoritative Slice D2 `guildmark:world_map` server payload, updating shared
+    /// watercolour parchment fog-of-war tiles, discovered Regions, and map pins.
+    pub fn handle_world_map(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = WorldMapS2C::decode(bytes)?;
+        let summary = match &msg {
+            WorldMapS2C::FullSync {
+                regions,
+                fog_tiles,
+                pins,
+            } => format!(
+                "world_map full regions={} tiles={} pins={}",
+                regions.len(),
+                fog_tiles.len(),
+                pins.len()
+            ),
+            WorldMapS2C::FogRevealed {
+                tiles,
+                newly_discovered_region,
+                ..
+            } => format!(
+                "world_map revealed tiles={} new_region={}",
+                tiles.len(),
+                newly_discovered_region
+                    .as_ref()
+                    .map_or("none", |r| r.name.as_str())
+            ),
+            WorldMapS2C::PinAdded { pin, .. } => {
+                format!("world_map pin_added id={} kind={:?}", pin.pin_id, pin.kind)
+            }
+            WorldMapS2C::PinRemoved { pin_id } => format!("world_map pin_removed id={pin_id}"),
+            WorldMapS2C::PlayerPinsUpdated { players } => {
+                format!("world_map player_pins={}", players.len())
+            }
+        };
+        let cue = self.contracts.apply_world_map_s2c(&msg);
+        if let Some(ref event_name) = cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        Ok(ClientEvent::WorldMapUpdated {
+            summary,
+            sfx_cue: cue,
+        })
+    }
+
+    /// Processes an authoritative Slice D3 `guildmark:dialogue` server payload, updating
+    /// over-the-shoulder voiced NPC conversation state, Co-Op party vote tallies, and playing
+    /// verified `.ogg` voice cues.
+    pub fn handle_dialogue(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = DialogueS2C::decode(bytes)?;
+        let summary = match &msg {
+            DialogueS2C::Opened {
+                session_id,
+                speaker_name,
+                observer_mode,
+                ..
+            } => format!(
+                "dialogue opened session={session_id} speaker=\"{speaker_name}\" observer={observer_mode}"
+            ),
+            DialogueS2C::Say {
+                session_id,
+                serial,
+                lines,
+                choices,
+                ..
+            } => format!(
+                "dialogue say session={session_id} serial={serial} lines={} choices={}",
+                lines.len(),
+                choices.len()
+            ),
+            DialogueS2C::VoteUpdate {
+                session_id,
+                serial,
+                winning_choice_id,
+                ..
+            } => format!(
+                "dialogue vote session={session_id} serial={serial} winner={winning_choice_id:?}"
+            ),
+            DialogueS2C::Closed { session_id, reason } => {
+                format!("dialogue closed session={session_id} reason=\"{reason}\"")
+            }
+        };
+        let cue = self.living_world.apply_dialogue_s2c(&msg);
+        if let Some(ref event_name) = cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        for extra in self.living_world.drain_sfx_cues() {
+            if cue.as_deref() != Some(extra.as_str()) {
+                let _ = self.music.play_cue(&extra, 0.85, self.assets.as_ref());
+            }
+        }
+        Ok(ClientEvent::DialogueUpdated {
+            summary,
+            sfx_cue: cue,
+        })
+    }
+
+    /// Processes an authoritative Slice D3 `guildmark:settlement` server payload, updating
+    /// Village/Market/Trade UI, Coach fast-travel stops, Festivals, Sieges, Caravans, and Homesteads.
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_settlement(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = SettlementS2C::decode(bytes)?;
+        let summary = match &msg {
+            SettlementS2C::VillageOverview {
+                summary,
+                townsfolk,
+                coach_stops,
+            } => format!(
+                "settlement village=\"{}\" pop={} townsfolk={} stops={}",
+                summary.name,
+                summary.population,
+                townsfolk.len(),
+                coach_stops.len()
+            ),
+            SettlementS2C::MarketSnapshot {
+                village_name,
+                quotes,
+                ..
+            } => format!("settlement market=\"{village_name}\" goods={}", quotes.len()),
+            SettlementS2C::TradeResult {
+                good,
+                bought,
+                quantity,
+                accepted,
+                ..
+            } => format!(
+                "settlement trade good={good:?} bought={bought} qty={quantity} accepted={accepted}"
+            ),
+            SettlementS2C::CoachStops {
+                from_village_id,
+                stops,
+            } => format!("settlement coach_stops from={from_village_id} count={}", stops.len()),
+            SettlementS2C::CoachTravelResult {
+                accepted,
+                dest_name,
+                fare_paid,
+                ..
+            } => format!(
+                "settlement coach_travel accepted={accepted} dest=\"{dest_name}\" fare={fare_paid}"
+            ),
+            SettlementS2C::CoachPartyOffer {
+                leader_name,
+                dest_name,
+                fare_marks,
+                ..
+            } => format!(
+                "settlement coach_offer leader=\"{leader_name}\" dest=\"{dest_name}\" fare={fare_marks}"
+            ),
+            SettlementS2C::FestivalUpdate {
+                village_name,
+                festival,
+                ..
+            } => format!(
+                "settlement festival village=\"{village_name}\" active={}",
+                festival.is_some()
+            ),
+            SettlementS2C::SiegeUpdate {
+                village_name,
+                siege,
+                ..
+            } => format!(
+                "settlement siege village=\"{village_name}\" phase={:?} wave={}",
+                siege.phase, siege.wave
+            ),
+            SettlementS2C::HomesteadUpdate {
+                homestead,
+                accepted,
+                ..
+            } => format!(
+                "settlement homestead tier={:?} accepted={accepted}",
+                homestead.tier
+            ),
+            SettlementS2C::CaravanEvent {
+                caravan_id,
+                phase,
+                progress,
+                ..
+            } => format!("settlement caravan={caravan_id} phase={phase:?} prog={progress:.2}"),
+        };
+        let cue = self.living_world.apply_settlement_s2c(&msg);
+        match &msg {
+            SettlementS2C::MarketSnapshot { player_marks, .. } => {
+                self.hud.guild_marks = *player_marks;
+            }
+            SettlementS2C::TradeResult {
+                accepted: true,
+                new_player_marks,
+                ..
+            }
+            | SettlementS2C::CoachTravelResult {
+                accepted: true,
+                new_player_marks,
+                ..
+            } => {
+                self.hud.guild_marks = *new_player_marks;
+            }
+            _ => {}
+        }
+        if let Some(ref event_name) = cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        for extra in self.living_world.drain_sfx_cues() {
+            if cue.as_deref() != Some(extra.as_str()) {
+                let _ = self.music.play_cue(&extra, 0.85, self.assets.as_ref());
+            }
+        }
+        Ok(ClientEvent::SettlementUpdated {
+            summary,
+            sfx_cue: cue,
+        })
+    }
+
+    /// Processes an authoritative Slice D4 `guildmark:story` server payload, updating Walled
+    /// Capitals, Lairs, Field Boss bars, instanced boss loot, Factions, Companions, Parties,
+    /// Hollow Crown story chapters, boss music crossfades, and SFX cues.
+    pub fn handle_story(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = StoryS2C::decode(bytes)?;
+        let summary = match &msg {
+            StoryS2C::CapitalLayoutSync { layout } => format!(
+                "story capital=\"{}\" districts={}",
+                layout.name,
+                layout.districts.len()
+            ),
+            StoryS2C::LairProgressSync { progress, .. } => format!(
+                "story lair={} rooms={} cleared={}",
+                progress.lair_id,
+                progress.rooms.len(),
+                progress.cleared
+            ),
+            StoryS2C::BossEncounterSync { boss, .. } => format!(
+                "story boss=\"{}\" hp={:.1}/{:.1} phase={} players={}",
+                boss.name, boss.hp, boss.max_hp, boss.phase, boss.coop_player_count
+            ),
+            StoryS2C::BossVanquished {
+                boss_name,
+                banner_title,
+                ..
+            } => format!("story boss_vanquished=\"{boss_name}\" banner=\"{banner_title}\""),
+            StoryS2C::BossLootDropped { drop } => format!(
+                "story boss_loot id={} marks={} items={}",
+                drop.drop_id,
+                drop.guild_marks,
+                drop.items.len()
+            ),
+            StoryS2C::BossLootClaimed {
+                drop_id,
+                guild_marks,
+                items_granted,
+                ..
+            } => format!("story loot_claimed id={drop_id} marks={guild_marks} items={items_granted}"),
+            StoryS2C::OutlawEventSync { event } => {
+                format!("story outlaw id={} kind={:?}", event.event_id, event.kind)
+            }
+            StoryS2C::FactionStandingsSync { standings, .. } => {
+                format!("story factions count={}", standings.len())
+            }
+            StoryS2C::CompanionRosterSync { active, roster, .. } => {
+                format!("story companions active={active:?} count={}", roster.len())
+            }
+            StoryS2C::PartyRosterSync { roster } => format!(
+                "story party members={}",
+                roster.as_ref().map_or(0, |r| r.members.len())
+            ),
+            StoryS2C::HollowCrownSync { progress, .. } => format!(
+                "story hollow_crown chapter={:?} shards={}",
+                progress.chapter, progress.shards_found
+            ),
+        };
+        let audio = self.story.apply_s2c(&msg);
+        if let Some(ref event_name) = audio.sfx_cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        if let Some(ref track) = audio.music_key {
+            self.music
+                .request_track(Some(track.as_str()), 1.5, self.assets.as_ref());
+        } else if audio.restore_region_music {
+            self.music.request_track(
+                self.hud.current_region_kind.music_key(),
+                DEFAULT_CROSSFADE_SECS,
+                self.assets.as_ref(),
+            );
+        }
+        Ok(ClientEvent::StoryUpdated {
+            summary,
+            sfx_cue: audio.sfx_cue,
+            music_key: audio.music_key,
+        })
+    }
+
+    /// Processes an authoritative Slice D5 `guildmark:sea` server payload, updating Ship Helm
+    /// kinematics, crew rosters, charted Outer Sea islands, draught vehicles, cooking meal buffs,
+    /// world seasons, and Deep Abyss / Aether progress.
+    pub fn handle_sea(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = SeaS2C::decode(bytes)?;
+        let summary = match &msg {
+            SeaS2C::ShipSync(kin) => format!(
+                "sea ship={} name=\"{}\" crew={} trim={:.2}",
+                kin.ship_id,
+                kin.name,
+                kin.crew.len(),
+                kin.sail_trim
+            ),
+            SeaS2C::ShipRemoved {
+                ship_id, wrecked, ..
+            } => format!("sea ship_removed={ship_id} wrecked={wrecked}"),
+            SeaS2C::CrewBoarded { ship_id, member } => format!(
+                "sea crew_boarded ship={ship_id} player={} seat={:?}",
+                member.username, member.seat
+            ),
+            SeaS2C::CrewDisembarked {
+                ship_id,
+                player_uuid,
+            } => format!("sea crew_disembarked ship={ship_id} player={player_uuid}"),
+            SeaS2C::IslandDiscovered(isl) => {
+                format!("sea island_discovered id={} name=\"{}\"", isl.island_id, isl.name)
+            }
+            SeaS2C::ChartedIslandsSync(list) => format!("sea charted_islands count={}", list.len()),
+            SeaS2C::SeaEncounterAlert { kind, message, .. } => {
+                format!("sea encounter={kind:?} msg=\"{message}\"")
+            }
+            SeaS2C::DraughtVehicleSync(v) => format!(
+                "sea vehicle={} kind={:?} stamina={:.1}",
+                v.vehicle_id, v.kind, v.stamina
+            ),
+            SeaS2C::CookingResult {
+                dish_name, tier, ..
+            } => format!("sea cooked=\"{dish_name}\" tier={tier:?}"),
+            SeaS2C::MealBuffSync {
+                active_buff,
+                winter_chilled,
+            } => format!(
+                "sea meal_buff={} chilled={winter_chilled}",
+                active_buff.as_ref().map_or("none", |b| b.family.as_str())
+            ),
+            SeaS2C::SeasonSync {
+                state,
+                season_changed,
+            } => format!(
+                "sea season={:?} day={} changed={season_changed}",
+                state.season, state.day_in_season
+            ),
+            SeaS2C::AbyssSync { progress, .. } => format!(
+                "sea abyss unlocked={} layer={} strain={:.2}",
+                progress.unlocked_layer, progress.current_layer, progress.aether_strain
+            ),
+        };
+        let cue = self.sea.apply_s2c(&msg);
+        if let Some(event_name) = cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        Ok(ClientEvent::SeaUpdated {
+            summary,
+            sfx_cue: cue.map(ToOwned::to_owned),
+        })
+    }
+
+    /// Processes an authoritative Slice D6 `guildmark:empire` server payload, updating Realm,
+    /// Vassals, Dynasty, Council, War Fronts, World-Wonders, and far-LOD `(world_era, built_wonders_mask)`.
+    pub fn handle_empire(&mut self, bytes: &[u8]) -> Result<ClientEvent, WireError> {
+        let msg = EmpireS2C::decode(bytes)?;
+        let summary = match &msg {
+            EmpireS2C::OverviewSnapshot {
+                world_era,
+                built_wonders_mask,
+                realm,
+                vassals,
+                wars,
+                wonders,
+                ..
+            } => format!(
+                "empire overview era={world_era} mask=0x{built_wonders_mask:x} realm={} vassals={} wars={} wonders={}",
+                realm.as_ref().map_or("none", |r| r.name.as_str()),
+                vassals.len(),
+                wars.len(),
+                wonders.len()
+            ),
+            EmpireS2C::ActionFeedback { ok, title, .. } => {
+                format!("empire feedback ok={ok} title=\"{title}\"")
+            }
+            EmpireS2C::EraAndWondersUpdated {
+                world_era,
+                built_wonders_mask,
+                reason,
+            } => format!(
+                "empire lod era={world_era} mask=0x{built_wonders_mask:x} reason=\"{reason}\""
+            ),
+            EmpireS2C::WarFrontUpdated {
+                front,
+                banner_headline,
+                ..
+            } => format!(
+                "empire war id={} rival={} score={} headline=\"{banner_headline}\"",
+                front.war_id,
+                front.rival.display_name(),
+                front.war_score
+            ),
+            EmpireS2C::WonderProgressUpdated {
+                wonder,
+                completed_now,
+                world_era,
+                built_wonders_mask,
+                ..
+            } => format!(
+                "empire wonder id={} stage={:?} completed_now={completed_now} era={world_era} mask=0x{built_wonders_mask:x}",
+                wonder.wonder_id, wonder.stage
+            ),
+            EmpireS2C::DynastyAndCouncilUpdated { headline, .. } => {
+                format!("empire court \"{headline}\"")
+            }
+            EmpireS2C::VassalLedgerUpdated {
+                realm_id,
+                treasury,
+                vassals,
+                ..
+            } => format!(
+                "empire vassals realm={realm_id} treasury={treasury} count={}",
+                vassals.len()
+            ),
+        };
+        let cue = self.empire.apply_s2c(&msg);
+        let (era, mask) = self.empire.lod_horizon_state();
+        self.hud.world_era = era;
+        self.hud.built_wonders_mask = mask;
+        if let Some(ref event_name) = cue {
+            let _ = self
+                .music
+                .play_cue(event_name, 0.85, self.assets.as_ref());
+        }
+        let lod_refresh = self.empire.take_lod_refresh();
+        Ok(ClientEvent::EmpireUpdated {
+            summary,
+            sfx_cue: cue,
+            lod_refresh,
         })
     }
 }
@@ -668,5 +1255,174 @@ mod tests {
         };
         assert!(client.handle_combat(&move_reject.encode()).is_ok());
         assert!(client.combat.exhausted_flash_secs > 0.0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d2_to_d6_client_packet_dispatch_and_hud_sync() {
+        use guildmark_protocol::d2_contracts::{
+            AdventurerRank, FogTileCoord, GuildRankProgress, QuestS2C, WorldMapS2C,
+        };
+        use guildmark_protocol::d3_world::{
+            DialogueFamiliarity, DialogueLine, DialogueS2C, SettlementS2C, TownRole, TradeGood,
+            VoiceTimbre,
+        };
+        use guildmark_protocol::d4_story::{HollowCrownChapter, HollowCrownProgress, StoryS2C};
+        use guildmark_protocol::d5_sea::{DEFAULT_SEASON_LENGTH_DAYS, SeaS2C, SeasonStateSnapshot};
+        use guildmark_protocol::d6_empire::EmpireS2C;
+
+        let mut client = GuildmarkClientState::default();
+
+        // D2 Quest + WorldMap dispatch syncs HUD rank/XP/marks & map fog tiles.
+        let rank_pkt = QuestS2C::RankSync(GuildRankProgress {
+            rank: AdventurerRank::C,
+            level: 4,
+            xp: 900,
+            completed_contracts: 7,
+            guild_marks: 640,
+        });
+        assert!(matches!(
+            client.handle_quest(&rank_pkt.encode()),
+            Ok(ClientEvent::QuestUpdated { .. })
+        ));
+        assert_eq!(client.hud.player_rank, 4);
+        assert_eq!(client.hud.xp, 900);
+        assert_eq!(client.hud.guild_marks, 640);
+
+        let fog_pkt = WorldMapS2C::FogRevealed {
+            tiles: vec![FogTileCoord {
+                tile_x: 2,
+                tile_z: -1,
+                reveal_mask: u64::MAX,
+                dominant_kind: RegionKind::Heartland,
+                avg_height: 76,
+            }],
+            newly_discovered_region: None,
+            sfx_cue: None,
+        };
+        assert!(matches!(
+            client.handle_world_map(&fog_pkt.encode()),
+            Ok(ClientEvent::WorldMapUpdated { .. })
+        ));
+        assert!(client.contracts.is_block_revealed(2 * 256 + 10, -256 + 10));
+
+        // D3 Dialogue + Settlement dispatch opens dialogue & updates marks on trade.
+        let dlg_pkt = DialogueS2C::Opened {
+            session_id: 9,
+            entity_id: 101,
+            village_id: 1,
+            speaker_name: "Mara Thatch".into(),
+            speaker_role: TownRole::Baker,
+            speaker_epithet: "Baker of Ashbrook".into(),
+            timbre: VoiceTimbre::Woman,
+            familiarity: DialogueFamiliarity::Knows,
+            leader_uuid: "u-host".into(),
+            observer_mode: false,
+            party_vote_active: true,
+        };
+        assert!(matches!(
+            client.handle_dialogue(&dlg_pkt.encode()),
+            Ok(ClientEvent::DialogueUpdated { .. })
+        ));
+        assert!(client.living_world.dialogue.open);
+
+        // Multi-line voiced dialogue queues line 2 on tick() and drains immediately into music.
+        let say_pkt = DialogueS2C::Say {
+            session_id: 9,
+            serial: 1,
+            lines: vec![
+                DialogueLine {
+                    voice_key: "townsfolk.voice.woman.talk.greet.friend_0".into(),
+                    text: "Good morning, Warden.".into(),
+                    detail: None,
+                    duration_ticks: 10,
+                },
+                DialogueLine {
+                    voice_key: "townsfolk.voice.woman.talk.doing.baker_0".into(),
+                    text: "Fresh loaves just came off the hearth.".into(),
+                    detail: None,
+                    duration_ticks: 20,
+                },
+            ],
+            choices: Vec::new(),
+            closing: false,
+            vote_deadline_ticks: 0,
+            vote_tallies: Vec::new(),
+        };
+        assert!(matches!(
+            client.handle_dialogue(&say_pkt.encode()),
+            Ok(ClientEvent::DialogueUpdated { .. })
+        ));
+        // Advance past line 1 duration (10 ticks * 0.05 + 0.30s = 0.80s) -> tick() plays & drains line 2 cue!
+        client.tick(0.9);
+        assert_eq!(client.living_world.dialogue.active_line_idx, 1);
+        assert_eq!(client.living_world.drain_sfx_cues(), Vec::<String>::new());
+
+        let trade_pkt = SettlementS2C::TradeResult {
+            village_id: 1,
+            good: TradeGood::Bread,
+            bought: true,
+            quantity: 2,
+            marks_delta: -20,
+            new_player_marks: 620,
+            new_stock: 18,
+            accepted: true,
+            message: "Purchased 2 Bread".into(),
+            sfx_cue: None,
+        };
+        assert!(matches!(
+            client.handle_settlement(&trade_pkt.encode()),
+            Ok(ClientEvent::SettlementUpdated { .. })
+        ));
+        assert_eq!(client.hud.guild_marks, 620);
+
+        // D4 Story dispatch updates Hollow Crown tracker.
+        let story_pkt = StoryS2C::HollowCrownSync {
+            progress: HollowCrownProgress {
+                chapter: HollowCrownChapter::BroodmotherNest,
+                shards_found: 2,
+                active_vault_lair_id: None,
+                compass_target: None,
+                throne_unlocked: false,
+                hollow_king_slain: false,
+                world_flags: Vec::new(),
+            },
+            chapter_banner_title: Some("THE SECOND SHARD".into()),
+            chapter_banner_subtitle: Some("Two remnants of the Hollow Crown recovered".into()),
+            sfx_cue: None,
+        };
+        assert!(matches!(
+            client.handle_story(&story_pkt.encode()),
+            Ok(ClientEvent::StoryUpdated { .. })
+        ));
+        assert_eq!(client.story.hollow_crown.shards_found, 2);
+
+        // D5 Sea/Season dispatch updates client season state.
+        let season_pkt = SeaS2C::SeasonSync {
+            state: SeasonStateSnapshot::from_calendar(10, DEFAULT_SEASON_LENGTH_DAYS),
+            season_changed: true,
+        };
+        assert!(matches!(
+            client.handle_sea(&season_pkt.encode()),
+            Ok(ClientEvent::SeaUpdated { .. })
+        ));
+        assert_eq!(client.sea.season.calendar_day, 10);
+
+        // D6 Empire dispatch updates HUD world_era + built_wonders_mask & returns lod_refresh!
+        let lod_pkt = EmpireS2C::EraAndWondersUpdated {
+            world_era: 5,
+            built_wonders_mask: 1u64 << 3,
+            reason: "Spire of Dawn completed".into(),
+        };
+        let ev = client.handle_empire(&lod_pkt.encode());
+        assert!(matches!(
+            ev,
+            Ok(ClientEvent::EmpireUpdated {
+                lod_refresh: Some((5, 8)),
+                ..
+            })
+        ));
+        assert_eq!(client.hud.world_era, 5);
+        assert_eq!(client.hud.built_wonders_mask, 8);
     }
 }

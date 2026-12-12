@@ -2,7 +2,7 @@
 //!
 //! Enforces every Guildmark Fusion persistence invariant:
 //! - `WAL` mode, `foreign_keys = ON`, `busy_timeout = 5000`, `synchronous = NORMAL`
-//! - Forward-only sequential `schema_migrations` (`V0001__initial.sql`)
+//! - Forward-only sequential `schema_migrations` (`V0001`..`V0007`)
 //! - Atomic pre-migration SQLite Online Backup (`guildmark/backups/pre-migration-v<old>.sqlite`)
 //! - Downgrade refusal (`db.version > CURRENT_SCHEMA_VERSION`)
 //! - Append-only per-world `registry_id_map` (`numeric_id >= 65536`), aliases, and non-reused tombstones
@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::catalog::{FIRST_CUSTOM_ID, default_catalog, placeholder_key};
 
 /// Highest Chronicle SQLite schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 const MIGRATION_V0001_NAME: &str = "V0001__initial";
 const MIGRATION_V0001_SQL: &str = r"
@@ -361,6 +361,17 @@ impl ChronicleDb {
     #[must_use]
     pub const fn schema_version(&self) -> u32 {
         self.schema_version
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    #[inline]
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     /// Reads a key from `world_meta`.
@@ -1001,9 +1012,30 @@ fn read_schema_version(conn: &Connection) -> Result<u32, DbError> {
 }
 
 fn apply_migrations(conn: &mut Connection, existing_version: u32) -> Result<(), DbError> {
-    let migrations: [(u32, &str, &str); 2] = [
+    let migrations: [(u32, &str, &str); 7] = [
         (1, MIGRATION_V0001_NAME, MIGRATION_V0001_SQL),
         (2, MIGRATION_V0002_NAME, MIGRATION_V0002_SQL),
+        (
+            3,
+            crate::d2_contracts::MIGRATION_V0003_NAME,
+            crate::d2_contracts::MIGRATION_V0003_SQL,
+        ),
+        (
+            4,
+            crate::d3_world::MIGRATION_V0004_NAME,
+            crate::d3_world::MIGRATION_V0004_SQL,
+        ),
+        (
+            5,
+            crate::d4_story::MIGRATION_V0005_NAME,
+            crate::d4_story::MIGRATION_V0005_SQL,
+        ),
+        (
+            6,
+            crate::d5_sea::MIGRATION_V0006_NAME,
+            crate::d5_sea::MIGRATION_V0006_SQL,
+        ),
+        (7, "V0007__slice_d6_empire", crate::d6_empire::MIGRATION_V0007_SQL),
     ];
 
     for (version, name, sql) in migrations {
@@ -1040,7 +1072,7 @@ fn apply_migrations(conn: &mut Connection, existing_version: u32) -> Result<(), 
     Ok(())
 }
 
-/// Helper strictly for unit testing `V0001 -> V0002` upgrade + pre-migration backup.
+/// Helper strictly for unit testing `V0001 -> V0007` upgrade + pre-migration backup.
 #[cfg(test)]
 pub(crate) fn create_v1_chronicle_for_test(world_dir: &Path) -> Result<(), DbError> {
     let gm_dir = world_dir.join("guildmark");
@@ -1058,6 +1090,29 @@ pub(crate) fn create_v1_chronicle_for_test(world_dir: &Path) -> Result<(), DbErr
     tx.execute(
         "INSERT INTO player_profiles (uuid, username, guild_marks, last_seen_at)
          VALUES ('legacy-u1', 'OldWarden', 350, 1000)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Helper strictly for unit testing `V0002 -> V0007` upgrade + pre-migration backup.
+#[cfg(test)]
+pub(crate) fn create_v2_chronicle_for_test(world_dir: &Path) -> Result<(), DbError> {
+    create_v1_chronicle_for_test(world_dir)?;
+    let mut conn = Connection::open(world_dir.join("guildmark").join("chronicle.sqlite"))?;
+    configure_connection(&conn)?;
+    let checksum_v2 = format!("{:016x}", fnv1a_str(MIGRATION_V0002_SQL));
+    let tx = conn.transaction()?;
+    tx.execute_batch(MIGRATION_V0002_SQL)?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at, checksum)
+         VALUES (2, ?1, ?2, ?3)",
+        params![MIGRATION_V0002_NAME, unix_now_secs(), checksum_v2],
+    )?;
+    tx.execute(
+        "INSERT INTO wardfires (dimension, x, y, z, name, kindled_by, kindled_at)
+         VALUES ('minecraft:overworld', 12, 72, -8, 'Legacy Hearth', 'legacy-u1', 1001)",
         [],
     )?;
     tx.commit()?;
