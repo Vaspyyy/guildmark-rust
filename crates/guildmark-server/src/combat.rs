@@ -640,6 +640,7 @@ impl CombatEngine {
     }
 
     /// Validates a melee strike against a target entity and applies authoritative stance wear.
+    #[allow(clippy::too_many_lines)]
     pub fn resolve_strike(
         &mut self,
         uuid: &str,
@@ -652,20 +653,26 @@ impl CombatEngine {
 
         // Determine active move spec (or fall back to the weapon's opening light swing when
         // triggered directly from a vanilla Minecraft left-click without an explicit C2S StartMove).
-        let (spec, charge_ratio, is_crit_override) = if let Some(ref mut active) = p.active_move {
-            if let Some(expected_seq) = seq
-                && active.seq != expected_seq
-            {
-                return None;
-            }
-            if !active.hit_registry.insert((window, ctx.target_entity_id)) {
-                return None;
-            }
-            (active.move_id.spec(), active.charge_ratio, active.move_id.spec().is_critical)
-        } else {
-            let opening = ctx.weapon_class.profile().lights[0];
-            (opening.spec(), 0.0, false)
-        };
+        let (spec, charge_ratio, is_crit_override, effective_yaw) =
+            if let Some(ref mut active) = p.active_move {
+                if let Some(expected_seq) = seq
+                    && active.seq != expected_seq
+                {
+                    return None;
+                }
+                if !active.hit_registry.insert((window, ctx.target_entity_id)) {
+                    return None;
+                }
+                (
+                    active.move_id.spec(),
+                    active.charge_ratio,
+                    active.move_id.spec().is_critical,
+                    active.yaw_deg,
+                )
+            } else {
+                let opening = ctx.weapon_class.profile().lights[0];
+                (opening.spec(), 0.0, false, ctx.attacker_yaw_deg)
+            };
 
         // Validate distance & facing arc (with generous latency margin +0.85 blocks).
         let dx = ctx.target_pos[0] - ctx.attacker_pos[0];
@@ -678,7 +685,7 @@ impl CombatEngine {
             return None;
         }
         if horiz_dist > 0.35 && spec.arc_deg < 359.0 {
-            let angle = horizontal_angle_deg(ctx.attacker_yaw_deg, dx, dz);
+            let angle = horizontal_angle_deg(effective_yaw, dx, dz);
             if angle > (spec.arc_deg * 0.5 + 22.0) {
                 return None;
             }
@@ -723,9 +730,9 @@ impl CombatEngine {
         if is_critical {
             sfx_cues.push("combat.critical");
         } else if spec.is_heavy || spec.is_skill {
-            sfx_cues.push("combat.hit_heavy");
+            sfx_cues.push("combat.hit_armor");
         } else {
-            sfx_cues.push("combat.hit_light");
+            sfx_cues.push("combat.hit_flesh");
         }
 
         // Apply stance damage (or clear stagger after riposte).
